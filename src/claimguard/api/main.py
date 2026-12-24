@@ -20,12 +20,14 @@ from starlette.datastructures import UploadFile
 
 from claimguard import db
 from claimguard.api.schemas import (
+    AdjudicationRunResponse,
     AttachmentResponse,
     AuditEvent,
     ClaimAcceptedResponse,
     ClaimCreate,
     ClaimDetailResponse,
     HealthResponse,
+    SubmitResponse,
 )
 from claimguard.config import Settings
 from claimguard.redis_client import RedisClient
@@ -202,6 +204,27 @@ async def _upload_attachment(
     return AttachmentResponse(**dict(row))
 
 
+async def _submit_claim(
+    claim_id: UUID, request: Request, response: Response, rerun: bool = False
+) -> SubmitResponse:
+    """Queue a claim for adjudication. Use rerun=true to decide it again, e.g. after new bills."""
+    submission = await db.submit_claim(
+        request.app.state.pool, claim_id, rerun=rerun, request_id=request.state.request_id
+    )
+    if submission.outcome == "not_found":
+        raise HTTPException(404, "Claim not found")
+    if submission.outcome == "unknown_policy":
+        raise HTTPException(422, "The claim's policy_id does not match an active policy")
+    if submission.outcome == "already_decided":
+        raise HTTPException(409, "Claim was already processed; use rerun=true to run it again")
+    if submission.outcome == "in_progress":
+        response.headers["X-Idempotent-Replay"] = "true"
+    else:
+        await _enqueue(request.app.state.redis, claim_id)
+    assert submission.submitted_at is not None
+    return SubmitResponse(claim_id=claim_id, submitted_at=submission.submitted_at)
+
+
 def _too_large(max_bytes: int) -> HTTPException:
     return HTTPException(413, f"File exceeds the {max_bytes} byte limit")
 
@@ -210,9 +233,10 @@ async def _get_claim(claim_id: UUID, request: Request) -> ClaimDetailResponse:
     found = await db.get_claim(request.app.state.pool, claim_id)
     if found is None:
         raise HTTPException(404, "Claim not found")
-    claim, attachments, events = found
+    claim, attachments, events, latest_run = found
     return ClaimDetailResponse(
         **dict(claim),
+        latest_run=AdjudicationRunResponse(**dict(latest_run)) if latest_run else None,
         attachments=[AttachmentResponse(**dict(row)) for row in attachments],
         audit_events=[AuditEvent(**dict(event)) for event in events],
     )
@@ -281,7 +305,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await app.state.redis.close()
             await app.state.pool.close()
 
-    app = FastAPI(title="ClaimGuard AI", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="ClaimGuard AI", version="0.3.0", lifespan=lifespan)
     app.middleware("http")(_request_context)
     app.add_exception_handler(RequestValidationError, _validation_error)
     for error in (RedisError, asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError):
@@ -301,5 +325,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dependencies=[Depends(enforce_rate_limit)],
         openapi_extra=_UPLOAD_OPENAPI,
     )(_upload_attachment)
+    app.post(
+        "/claims/{claim_id}/submit",
+        status_code=202,
+        response_model=SubmitResponse,
+        dependencies=[Depends(enforce_rate_limit)],
+    )(_submit_claim)
     app.get("/claims/{claim_id}", response_model=ClaimDetailResponse)(_get_claim)
     return app

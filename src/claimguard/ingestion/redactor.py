@@ -64,8 +64,10 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
 )  # fmt: skip
 
-_WORD = r"[^\W\d_][\w'’-]*\.?"
-_CAPITALISED = r"[^\W\d_a-z][\w'’-]*\.?"
+# Only initials and titles keep their full stop. After any other word it ends the sentence.
+_DOTTED = r"(?:[^\W\d_]|(?i:Dr|Mr|Mrs|Ms|Jr|Sr|St))\."
+_WORD = rf"(?:{_DOTTED}|[^\W\d_][\w'’-]*)"
+_CAPITALISED = rf"(?:(?![a-z]){_DOTTED}|[^\W\d_a-z][\w'’-]*)"
 _NAME = rf"{_CAPITALISED}(?:[ \t]+(?:(?:de|der|van|von|bin|al|la|du)[ \t]+)*{_CAPITALISED}){{0,3}}"
 # Uncapitalised names are accepted only where the context leaves little doubt.
 _FIELD_NAME = rf"{_NAME}|{_WORD}(?:[ \t]+{_WORD}){{1,2}}(?=[ \t]*$)"
@@ -152,14 +154,68 @@ class _Span:
     value: str
 
 
-def redact(texts: Mapping[str, str], tokenise: Tokenise) -> dict[str, Redaction]:
-    """Redact related texts together, so a name found in one is removed from all of them."""
+# Name parts that are also everyday words. In lowercase they are left alone, so that a claimant
+# called Bill Banks does not blank out every mention of a bill.
+_ORDINARY_WORDS = frozenset(
+    """
+    august banks bill bush can carpenter chase church cook cross day dean drew ford frank grace
+    grant green hill hope hunter joy june king lane long love mark may miller park paul pat penny
+    price rich rob rose stone summer sue taylor van walker ward west white will winter wood young
+    """.split()
+)
+_TOKEN = re.compile(r"\b[A-Z_]+#[0-9A-F]{12}\b")
+
+
+def redact(
+    texts: Mapping[str, str], tokenise: Tokenise, claimant_name: str | None = None
+) -> dict[str, Redaction]:
+    """Redact related texts together, so a name found in one is removed from all of them.
+
+    claimant_name is removed wherever it appears, whether or not detection would find it.
+    """
     detected = {scope: list(_detect(text)) for scope, text in texts.items()}
-    known = _known_values(span for spans in detected.values() for span in spans)
+    declared = [_Span(0, 0, "CLAIMANT", claimant_name)] if claimant_name else []
+    known = _known_values([*declared, *(span for spans in detected.values() for span in spans)])
+    any_case = _lowercase_parts(claimant_name)
     return {
-        scope: _replace(text, [*detected[scope], *_find_known(text, known)], known, tokenise)
+        scope: _replace(
+            text, [*detected[scope], *_find_known(text, known, any_case)], known, tokenise
+        )
         for scope, text in texts.items()
     }
+
+
+def scrub(
+    text: str,
+    known_values: Iterable[tuple[str, str]],
+    tokenise: Tokenise,
+    claimant_name: str | None = None,
+) -> str:
+    """Replace every already-known (type, value) in text. Runs no detection of its own."""
+    known = _known_values([_Span(0, 0, kind, value) for kind, value in known_values])
+    any_case = _lowercase_parts(claimant_name)
+    return _replace(text, list(_find_known(text, known, any_case)), known, tokenise).text
+
+
+def find_residual(text: str) -> dict[str, int]:
+    """Count PII still detectable in redacted text, by type. Surrogate tokens do not count."""
+    # A same-length mask keeps the surrounding text in place for the patterns.
+    masked = _TOKEN.sub(lambda match: "\u2588" * len(match.group()), text)
+    spans = [span for span in _detect(masked) if any(c.isalnum() for c in span.value)]
+    # Overlapping matches are one finding, reported as the highest-priority type.
+    found = Counter(
+        min((span.type for span in group), key=_PRIORITY.index) for _, _, group in _merge(spans)
+    )
+    return dict(sorted(found.items()))
+
+
+def strip_tokens(text: str) -> str:
+    """Drop surrogate tokens, which carry no meaning for search."""
+    return _TOKEN.sub(" ", text)
+
+
+def _lowercase_parts(claimant_name: str | None) -> frozenset[str]:
+    return frozenset(_fold(claimant_name or "").split()) - _ORDINARY_WORDS
 
 
 @lru_cache(maxsize=1)
@@ -248,7 +304,9 @@ def _known_values(spans: Iterable[_Span]) -> dict[str, tuple[str, str]]:
     return known
 
 
-def _find_known(text: str, known: Mapping[str, tuple[str, str]]) -> Iterator[_Span]:
+def _find_known(
+    text: str, known: Mapping[str, tuple[str, str]], any_case: frozenset[str]
+) -> Iterator[_Span]:
     if not known:
         return
     alternatives = "|".join(
@@ -258,9 +316,16 @@ def _find_known(text: str, known: Mapping[str, tuple[str, str]]) -> Iterator[_Sp
     for match in re.finditer(rf"(?<!\w)(?:{alternatives})(?!\w)", text, re.IGNORECASE):
         kind, value = known.get(_fold(match.group()), ("PERSON", match.group()))
         # A single name part must be capitalised: "Grant" is a name, "grant" is a verb.
-        if kind in _NAME_TYPES and " " not in _fold(match.group()) and match.group().islower():
-            if _fold(value) != _fold(match.group()):
-                continue
+        # Parts of the declared claimant name are the exception.
+        found = _fold(match.group())
+        if (
+            kind in _NAME_TYPES
+            and match.group().islower()
+            and " " not in found
+            and found != _fold(value)
+            and found not in any_case
+        ):
+            continue
         yield _Span(match.start(), match.end(), kind, value)
 
 

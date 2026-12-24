@@ -1,13 +1,14 @@
 """Application settings, read from the environment or a local .env file."""
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
     # Required on purpose: connection strings carry credentials, so there is no default.
     database_url: str
@@ -24,5 +25,21 @@ class Settings(BaseSettings):
     max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1)
     # Needed by the worker only, so the API can start without it. Vault checks its length.
     pii_vault_pepper: SecretStr | None = None
+
+    # "fake" is deterministic and offline. It is for tests and demos, not real decisions.
+    gemini_provider: Literal["fake", "gemini"] = "fake"
+    # Worker only. Without it, live adjudication is routed to a human.
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_thinking_level: Literal["minimal", "low", "medium", "high"] = "medium"
+    gemini_embedding_model: str = "gemini-embedding-001"
+    gemini_timeout_seconds: float = Field(default=30, gt=0)
+    # USD per million tokens, for cost estimates only.
+    gemini_input_price: float = Field(default=0.30, ge=0)
+    gemini_output_price: float = Field(default=2.50, ge=0)
+
+    retrieval_top_k: int = Field(default=6, ge=1, le=20)
+    # Minimum cosine similarity for a clause to count as evidence. None: the embedder's default.
+    retrieval_min_similarity: float | None = Field(default=None, ge=0, le=1)
 
     log_level: str = "INFO"

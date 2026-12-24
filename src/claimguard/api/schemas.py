@@ -32,11 +32,16 @@ class ClaimCreate(BaseModel):
     claimed_amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     narrative: LongText
     attachment_refs: list[AttachmentRef] = Field(default_factory=list, max_length=50)
+    # Optional but recommended: a declared name is always redacted, even if NER would miss it.
+    claimant_name: ShortText | None = None
 
     def request_hash(self) -> str:
         """SHA-256 of the canonical body: sorted keys, amounts fixed to two decimals."""
         body = self.model_dump(mode="json")
         body["claimed_amount"] = f"{self.claimed_amount:.2f}"
+        if self.claimant_name is None:
+            # Keeps hashes stored before this field existed valid, so old retries still replay.
+            del body["claimant_name"]
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -66,6 +71,30 @@ class AttachmentResponse(BaseModel):
     created_at: datetime
 
 
+class SubmitResponse(BaseModel):
+    claim_id: UUID
+    status: Literal["SUBMITTED"] = "SUBMITTED"
+    submitted_at: datetime
+
+
+class AdjudicationRunResponse(BaseModel):
+    """A recommendation for a human reviewer, never a payout or a final denial."""
+
+    run_id: UUID
+    verdict: str
+    confidence: float
+    cited_clause_ids: list[str]
+    evidence_sufficient: bool
+    rationale: str | None
+    model_name: str
+    prompt_version: str
+    latency_ms: int
+    input_tokens: int
+    output_tokens: int
+    estimated_cost_usd: Decimal
+    created_at: datetime
+
+
 class ClaimDetailResponse(BaseModel):
     claim_id: UUID
     policy_id: str
@@ -78,6 +107,8 @@ class ClaimDetailResponse(BaseModel):
     redaction_summary: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    submitted_at: datetime | None
+    latest_run: AdjudicationRunResponse | None
     attachments: list[AttachmentResponse]
     audit_events: list[AuditEvent]
 

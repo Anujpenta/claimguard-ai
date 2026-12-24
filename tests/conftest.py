@@ -59,7 +59,8 @@ def base_settings() -> Settings:
             await conn.close()
 
     asyncio.run(recreate())
-    return settings.model_copy(update={"database_url": test_url})
+    # Always the fake provider, even if .env enables live calls.
+    return settings.model_copy(update={"database_url": test_url, "gemini_provider": "fake"})
 
 
 @pytest.fixture

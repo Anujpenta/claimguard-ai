@@ -77,6 +77,12 @@ services:
       <<: *app-env
       # Only the worker can encrypt or decrypt vault entries; the API never gets the key.
       PII_VAULT_PEPPER: ${PII_VAULT_PEPPER:?add PII_VAULT_PEPPER to .env (see .env.example)}
+      # The API never gets the Gemini key either.
+      GEMINI_PROVIDER: ${GEMINI_PROVIDER:-fake}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      RETRIEVAL_MIN_SIMILARITY: ${RETRIEVAL_MIN_SIMILARITY:-}
     healthcheck:
       # Touched after every loop and before each document. OCR of one document may take 120 s.
       test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/claimguard-worker.heartbeat') > 180)"]
@@ -96,6 +102,12 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379/0
+      RUN_LIVE_GEMINI: ${RUN_LIVE_GEMINI:-}
+      GEMINI_PROVIDER: ${GEMINI_PROVIDER:-fake}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      RETRIEVAL_MIN_SIMILARITY: ${RETRIEVAL_MIN_SIMILARITY:-}
     depends_on:
       postgres:
         condition: service_healthy

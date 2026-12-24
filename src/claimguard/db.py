@@ -1,9 +1,11 @@
 """PostgreSQL access: connection pool, health check and claim queries."""
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -58,8 +60,9 @@ async def insert_claim(
         row = await conn.fetchrow(
             """
             INSERT INTO claims (claim_id, idempotency_key, request_hash, policy_id, claim_type,
-                                incident_date, claimed_amount, narrative, attachment_refs)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                incident_date, claimed_amount, narrative, attachment_refs,
+                                claimant_name)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (idempotency_key) DO NOTHING
             RETURNING claim_id, request_hash, created_at
             """,
@@ -72,6 +75,7 @@ async def insert_claim(
             claim.claimed_amount,
             claim.narrative,
             claim.attachment_refs,
+            claim.claimant_name,
         )
         if row is not None:
             await _append_audit(
@@ -97,13 +101,15 @@ async def find_by_idempotency_key(pool: asyncpg.Pool, key: str) -> asyncpg.Recor
 
 async def get_claim(
     pool: asyncpg.Pool, claim_id: UUID
-) -> tuple[asyncpg.Record, list[asyncpg.Record], list[asyncpg.Record]] | None:
-    """Return claim metadata, attachments and audit events, never raw text."""
+) -> (
+    tuple[asyncpg.Record, list[asyncpg.Record], list[asyncpg.Record], asyncpg.Record | None] | None
+):
+    """Return claim metadata, attachments, audit events and the latest run, never raw text."""
     async with pool.acquire() as conn:
         claim = await conn.fetchrow(
             """
             SELECT claim_id, policy_id, claim_type, incident_date, claimed_amount, status,
-                   redacted_narrative, redaction_summary, created_at, updated_at
+                   redacted_narrative, redaction_summary, created_at, updated_at, submitted_at
             FROM claims WHERE claim_id = $1
             """,
             claim_id,
@@ -124,7 +130,18 @@ async def get_claim(
             """,
             claim_id,
         )
-        return claim, attachments, events
+        latest_run = await conn.fetchrow(
+            """
+            SELECT r.run_id, r.verdict, r.confidence, r.cited_clause_ids, r.evidence_sufficient,
+                   r.raw_response_redacted ->> 'rationale' AS rationale, r.model_name,
+                   r.prompt_version, r.latency_ms, r.input_tokens, r.output_tokens,
+                   r.estimated_cost_usd, r.created_at
+            FROM claims c JOIN adjudication_runs r ON r.run_id = c.latest_run_id
+            WHERE c.claim_id = $1
+            """,
+            claim_id,
+        )
+        return claim, attachments, events, latest_run
 
 
 async def claim_exists(pool: asyncpg.Pool, claim_id: UUID) -> bool:
@@ -225,9 +242,11 @@ async def load_for_redaction(
 ) -> tuple[asyncpg.Record, list[asyncpg.Record], list[asyncpg.Record]] | None:
     """Return (claim, attachments, vaulted raw texts), or None if nothing needs processing."""
     claim = await conn.fetchrow(
-        "SELECT narrative, pii_vaulted_at FROM claims WHERE claim_id = $1", claim_id
+        "SELECT narrative, claimant_name, pii_vaulted_at, status FROM claims WHERE claim_id = $1",
+        claim_id,
     )
-    if claim is None:
+    # A claim in redaction review waits until it is resubmitted.
+    if claim is None or claim["status"] == "NEEDS_REDACTION_REVIEW":
         return None
     attachments = await conn.fetch(
         """
@@ -257,17 +276,17 @@ class VaultEntry:
     encrypted_value: str
 
 
-async def save_redaction(
-    conn: PoolConnectionProxy,
-    claim_id: UUID,
-    *,
-    vault_entries: list[VaultEntry],
-    redacted_narrative: str,
+@dataclass(frozen=True)
+class RedactionPlan:
+    vault_entries: list[VaultEntry]
+    redacted_narrative: str
     # attachment_id -> (redacted text or None, engine)
-    attachments: dict[UUID, tuple[str | None, str]],
-    summary: dict[str, Any],
-    audit_details: dict[str, Any],
-) -> None:
+    attachments: dict[UUID, tuple[str | None, str]]
+    summary: dict[str, Any]
+    audit_details: dict[str, Any]
+
+
+async def save_redaction(conn: PoolConnectionProxy, claim_id: UUID, plan: RedactionPlan) -> None:
     """Vault the raw values and replace them with redacted text. Call inside try_claim_lock."""
     await conn.executemany(
         """
@@ -277,7 +296,7 @@ async def save_redaction(
         """,
         [
             (claim_id, e.scope, e.token, e.entity_type, e.value_hash, e.encrypted_value)
-            for e in vault_entries
+            for e in plan.vault_entries
         ],
     )
     await conn.executemany(
@@ -285,19 +304,19 @@ async def save_redaction(
         UPDATE claim_attachments SET extracted_text_redacted = $2, ocr_engine = $3
         WHERE attachment_id = $1
         """,
-        [(attachment_id, text, engine) for attachment_id, (text, engine) in attachments.items()],
+        [(key, text, engine) for key, (text, engine) in plan.attachments.items()],
     )
     await conn.execute(
         """
         UPDATE claims
-        SET narrative = $2, redacted_narrative = $3, redaction_summary = $4,
+        SET narrative = $2, claimant_name = NULL, redacted_narrative = $3, redaction_summary = $4,
             pii_vaulted_at = NOW(), updated_at = NOW()
         WHERE claim_id = $1
         """,
         claim_id,
         NARRATIVE_MOVED,
-        redacted_narrative,
-        summary,
+        plan.redacted_narrative,
+        plan.summary,
     )
     await _append_audit(
         conn,
@@ -305,7 +324,206 @@ async def save_redaction(
         request_id=await _intake_request_id(conn, claim_id),
         stage="redaction",
         event_type="PII_REDACTED",
-        details=audit_details,
+        details=plan.audit_details,
+    )
+
+
+async def save_redaction_failure(conn: PoolConnectionProxy, claim_id: UUID, reason: str) -> None:
+    await _set_status(conn, claim_id, "NEEDS_REDACTION_REVIEW")
+    await _append_audit(
+        conn,
+        claim_id=claim_id,
+        request_id=await _intake_request_id(conn, claim_id),
+        stage="redaction",
+        event_type="REDACTION_FAILED",
+        details={"error": reason, "status": "NEEDS_REDACTION_REVIEW"},
+    )
+
+
+@dataclass(frozen=True)
+class Submission:
+    # "accepted", "in_progress", "already_decided", "unknown_policy" or "not_found"
+    outcome: str
+    submitted_at: datetime | None = None
+
+
+async def submit_claim(
+    pool: asyncpg.Pool, claim_id: UUID, *, rerun: bool, request_id: str
+) -> Submission:
+    """Mark a claim ready for adjudication, if its policy is known and it is not decided yet."""
+    async with pool.acquire() as conn, conn.transaction():
+        # NO KEY UPDATE serialises submits without blocking uploads to the same claim.
+        claim = await conn.fetchrow(
+            """
+            SELECT status, submitted_at, policy_id FROM claims
+            WHERE claim_id = $1 FOR NO KEY UPDATE
+            """,
+            claim_id,
+        )
+        if claim is None:
+            return Submission("not_found")
+        if claim["status"] == "SUBMITTED":
+            return Submission("in_progress", claim["submitted_at"])
+        if claim["status"] not in ("PENDING", "QUEUED_FOR_PROCESSING") and not rerun:
+            return Submission("already_decided", claim["submitted_at"])
+        if not await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM policies WHERE policy_id = $1 AND status = 'ACTIVE')",
+            claim["policy_id"],
+        ):
+            return Submission("unknown_policy")
+        submitted_at = await conn.fetchval(
+            """
+            UPDATE claims SET status = 'SUBMITTED', submitted_at = NOW(), updated_at = NOW()
+            WHERE claim_id = $1 RETURNING submitted_at
+            """,
+            claim_id,
+        )
+        await _append_audit(
+            conn,
+            claim_id=claim_id,
+            request_id=request_id,
+            stage="adjudication",
+            event_type="CLAIM_SUBMITTED",
+            details={"from": claim["status"], "to": "SUBMITTED", "rerun": rerun},
+        )
+        return Submission("accepted", submitted_at)
+
+
+@dataclass(frozen=True)
+class AdjudicationWork:
+    claim: asyncpg.Record
+    policy: asyncpg.Record | None
+    attachments: list[asyncpg.Record]
+    vault_values: list[asyncpg.Record]
+
+
+async def load_for_adjudication(
+    conn: PoolConnectionProxy, claim_id: UUID
+) -> AdjudicationWork | None:
+    """Load a submitted, fully redacted claim, or None if it is not ready.
+
+    Selects no raw column: the vault rows are encrypted and used only to check outgoing text.
+    """
+    claim = await conn.fetchrow(
+        """
+        SELECT policy_id, claim_type, incident_date, claimed_amount, redacted_narrative
+        FROM claims c
+        WHERE claim_id = $1 AND status = 'SUBMITTED' AND pii_vaulted_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM claim_attachments a
+                          WHERE a.claim_id = c.claim_id AND a.ocr_engine IS NULL)
+        """,
+        claim_id,
+    )
+    if claim is None:
+        return None
+    policy = await conn.fetchrow(
+        """
+        SELECT policy_id, product_type, version, effective_from, effective_to, title
+        FROM policies WHERE policy_id = $1 AND status = 'ACTIVE'
+        """,
+        claim["policy_id"],
+    )
+    attachments = await conn.fetch(
+        """
+        SELECT ocr_engine, extracted_text_redacted FROM claim_attachments
+        WHERE claim_id = $1 ORDER BY created_at, attachment_id
+        """,
+        claim_id,
+    )
+    vault_values = await conn.fetch(
+        """
+        SELECT scope, token, entity_type, encrypted_value FROM pii_vault
+        WHERE claim_id = $1 AND entity_type <> 'RAW_TEXT'
+        """,
+        claim_id,
+    )
+    return AdjudicationWork(claim, policy, attachments, vault_values)
+
+
+@dataclass(frozen=True)
+class AdjudicationRun:
+    run_id: UUID
+    policy_id: str
+    model_name: str
+    prompt_version: str
+    verdict: str
+    confidence: float
+    cited_clause_ids: Sequence[str]
+    retrieved_chunk_ids: Sequence[UUID]
+    evidence_sufficient: bool
+    latency_ms: int
+    input_tokens: int
+    output_tokens: int
+    estimated_cost_usd: float
+    raw_response_redacted: dict[str, Any]
+
+
+async def save_adjudication(
+    conn: PoolConnectionProxy,
+    claim_id: UUID,
+    *,
+    status: str,
+    event_type: str,
+    details: dict[str, Any],
+    run: AdjudicationRun | None,
+) -> None:
+    """Record the outcome. Call inside try_claim_lock."""
+    # The ID of the submit request that led to this outcome.
+    request_id = str(
+        await conn.fetchval(
+            """
+            SELECT request_id FROM audit_events
+            WHERE claim_id = $1 AND event_type = 'CLAIM_SUBMITTED'
+            ORDER BY event_id DESC LIMIT 1
+            """,
+            claim_id,
+        )
+        or "unknown"
+    )
+    if run is not None:
+        await conn.execute(
+            """
+            INSERT INTO adjudication_runs
+                (run_id, claim_id, request_id, policy_id, model_name, prompt_version, verdict,
+                 confidence, cited_clause_ids, retrieved_chunk_ids, evidence_sufficient,
+                 latency_ms, input_tokens, output_tokens, estimated_cost_usd,
+                 raw_response_redacted)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            """,
+            run.run_id,
+            claim_id,
+            request_id,
+            run.policy_id,
+            run.model_name,
+            run.prompt_version,
+            run.verdict,
+            Decimal(f"{run.confidence:.3f}"),
+            list(run.cited_clause_ids),
+            list(run.retrieved_chunk_ids),
+            run.evidence_sufficient,
+            run.latency_ms,
+            run.input_tokens,
+            run.output_tokens,
+            Decimal(f"{run.estimated_cost_usd:.6f}"),
+            run.raw_response_redacted,
+        )
+        await conn.execute(
+            "UPDATE claims SET latest_run_id = $2 WHERE claim_id = $1", claim_id, run.run_id
+        )
+    await _set_status(conn, claim_id, status)
+    await _append_audit(
+        conn,
+        claim_id=claim_id,
+        request_id=request_id,
+        stage="adjudication",
+        event_type=event_type,
+        details={"status": status, **details},
+    )
+
+
+async def _set_status(conn: PoolConnectionProxy, claim_id: UUID, status: str) -> None:
+    await conn.execute(
+        "UPDATE claims SET status = $2, updated_at = NOW() WHERE claim_id = $1", claim_id, status
     )
 
 
@@ -314,12 +532,14 @@ async def find_unprocessed(pool: asyncpg.Pool, older_than_seconds: int) -> list[
     rows = await pool.fetch(
         """
         SELECT claim_id FROM claims c
-        WHERE ((status = 'PENDING' OR pii_vaulted_at IS NULL)
-               AND created_at <= NOW() - make_interval(secs => $1))
-           OR EXISTS (
-               SELECT 1 FROM claim_attachments a
-               WHERE a.claim_id = c.claim_id AND a.ocr_engine IS NULL
-                 AND a.created_at <= NOW() - make_interval(secs => $1))
+        WHERE status <> 'NEEDS_REDACTION_REVIEW' AND (
+            ((status = 'PENDING' OR pii_vaulted_at IS NULL)
+             AND created_at <= NOW() - make_interval(secs => $1))
+            OR (status = 'SUBMITTED' AND submitted_at <= NOW() - make_interval(secs => $1))
+            OR EXISTS (
+                SELECT 1 FROM claim_attachments a
+                WHERE a.claim_id = c.claim_id AND a.ocr_engine IS NULL
+                  AND a.created_at <= NOW() - make_interval(secs => $1)))
         ORDER BY created_at LIMIT 100
         """,
         float(older_than_seconds),

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "claimguard-ai"
-version = "0.2.0"
+version = "0.3.0"
 description = "Auditable, privacy-first claims intake and triage"
 requires-python = ">=3.11"
 dependencies = [
@@ -17,6 +17,7 @@ dependencies = [
     "asyncpg>=0.30",
     "redis>=5.0",
     "cryptography>=43",
+    "httpx>=0.27",
     # Document extraction. pypdfium2 renders scanned PDF pages to images for OCR.
     "pypdf>=5.0",
     "pypdfium2>=4.30",
@@ -29,14 +30,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "httpx>=0.27", "fpdf2>=2.8", "ruff>=0.8", "mypy>=1.13", "asyncpg-stubs"]
+dev = ["pytest>=8.0", "fpdf2>=2.8", "ruff>=0.8", "mypy>=1.13", "asyncpg-stubs"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/claimguard"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra --strict-markers"
+markers = ["live_gemini: makes billable Gemini calls; needs RUN_LIVE_GEMINI=1 and a key"]
 
 [tool.ruff]
 line-length = 100
