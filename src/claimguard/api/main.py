@@ -16,9 +16,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
+from starlette.datastructures import UploadFile
 
 from claimguard import db
 from claimguard.api.schemas import (
+    AttachmentResponse,
     AuditEvent,
     ClaimAcceptedResponse,
     ClaimCreate,
@@ -27,12 +29,29 @@ from claimguard.api.schemas import (
 )
 from claimguard.config import Settings
 from claimguard.redis_client import RedisClient
+from claimguard.storage import AttachmentStorage, UnsupportedFileType
 
 logger = logging.getLogger("claimguard.api")
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _IN_FLIGHT_POLLS = 20
 _IN_FLIGHT_POLL_SECONDS = 0.1
+# Room for multipart boundaries and headers around the file itself.
+_MULTIPART_OVERHEAD_BYTES = 16 * 1024
+_UPLOAD_OPENAPI = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {"file": {"type": "string", "format": "binary"}},
+                }
+            }
+        },
+    }
+}
 
 
 def _log(level: int, event: str, **fields: object) -> None:
@@ -129,21 +148,73 @@ async def _create_claim(
             raise HTTPException(503, "Please retry", headers={"Retry-After": "1"})
         return _replay(existing, request_hash, response)
 
+    await _enqueue(redis, claim_id)
+    return ClaimAcceptedResponse(claim_id=claim_id, created_at=row["created_at"])
+
+
+async def _enqueue(redis: RedisClient, claim_id: UUID) -> None:
     try:
         await redis.enqueue_claim(claim_id)
     except (RedisError, OSError):
-        # The claim is committed, so accept it. The worker's stale sweep will enqueue it.
+        # The data is committed, so accept it. The worker's sweep will enqueue it later.
         _log(logging.ERROR, "enqueue_failed", claim_id=claim_id)
-    return ClaimAcceptedResponse(claim_id=claim_id, created_at=row["created_at"])
+
+
+async def _upload_attachment(
+    claim_id: UUID, request: Request, response: Response
+) -> AttachmentResponse:
+    pool: asyncpg.Pool = request.app.state.pool
+    max_bytes: int = request.app.state.settings.max_upload_bytes
+
+    # Checked before reading: parsing the form writes the whole body to disk. The server
+    # never reads past the declared length. This is why `file` is not an UploadFile parameter.
+    length = request.headers.get("Content-Length", "")
+    if not length.isdecimal():
+        raise HTTPException(411, "Content-Length header is required")
+    if int(length) > max_bytes + _MULTIPART_OVERHEAD_BYTES:
+        raise _too_large(max_bytes)
+    if not await db.claim_exists(pool, claim_id):
+        raise HTTPException(404, "Claim not found")
+
+    async with request.form(max_files=1, max_fields=1) as form:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(400, "Multipart field 'file' is required")
+        data = await file.read()
+    if len(data) > max_bytes:
+        raise _too_large(max_bytes)
+
+    try:
+        stored = await asyncio.to_thread(request.app.state.storage.save, claim_id, data)
+    except UnsupportedFileType as exc:
+        raise HTTPException(415, str(exc)) from None
+    row, created = await db.insert_attachment(
+        pool,
+        claim_id=claim_id,
+        stored=stored,
+        size=len(data),
+        request_id=request.state.request_id,
+    )
+    if created:
+        await _enqueue(request.app.state.redis, claim_id)
+    else:
+        response.headers["X-Idempotent-Replay"] = "true"
+    return AttachmentResponse(**dict(row))
+
+
+def _too_large(max_bytes: int) -> HTTPException:
+    return HTTPException(413, f"File exceeds the {max_bytes} byte limit")
 
 
 async def _get_claim(claim_id: UUID, request: Request) -> ClaimDetailResponse:
     found = await db.get_claim(request.app.state.pool, claim_id)
     if found is None:
         raise HTTPException(404, "Claim not found")
-    claim, events = found
+    claim, attachments, events = found
     return ClaimDetailResponse(
-        **dict(claim), audit_events=[AuditEvent(**dict(event)) for event in events]
+        **dict(claim),
+        attachments=[AttachmentResponse(**dict(row)) for row in attachments],
+        audit_events=[AuditEvent(**dict(event)) for event in events],
     )
 
 
@@ -202,13 +273,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pool = await db.create_pool(config.database_url)
         app.state.redis = RedisClient(config)
+        app.state.settings = config
+        app.state.storage = AttachmentStorage(config.storage_root)
         try:
             yield
         finally:
             await app.state.redis.close()
             await app.state.pool.close()
 
-    app = FastAPI(title="ClaimGuard AI", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="ClaimGuard AI", version="0.2.0", lifespan=lifespan)
     app.middleware("http")(_request_context)
     app.add_exception_handler(RequestValidationError, _validation_error)
     for error in (RedisError, asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError):
@@ -221,5 +294,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=ClaimAcceptedResponse,
         dependencies=[Depends(enforce_rate_limit)],
     )(_create_claim)
+    app.post(
+        "/claims/{claim_id}/attachments",
+        status_code=202,
+        response_model=AttachmentResponse,
+        dependencies=[Depends(enforce_rate_limit)],
+        openapi_extra=_UPLOAD_OPENAPI,
+    )(_upload_attachment)
     app.get("/claims/{claim_id}", response_model=ClaimDetailResponse)(_get_claim)
     return app

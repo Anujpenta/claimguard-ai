@@ -56,6 +56,16 @@ class AuditEvent(BaseModel):
     created_at: datetime
 
 
+class AttachmentResponse(BaseModel):
+    attachment_id: UUID
+    filename: str
+    content_type: str
+    sha256: str
+    # None until the worker has processed the file; "failed" if no text could be extracted.
+    ocr_engine: str | None
+    created_at: datetime
+
+
 class ClaimDetailResponse(BaseModel):
     claim_id: UUID
     policy_id: str
@@ -63,8 +73,12 @@ class ClaimDetailResponse(BaseModel):
     incident_date: date
     claimed_amount: Decimal
     status: str
+    # None until the worker has redacted the claim.
+    redacted_narrative: str | None
+    redaction_summary: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    attachments: list[AttachmentResponse]
     audit_events: list[AuditEvent]
 
 

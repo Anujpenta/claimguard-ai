@@ -1,0 +1,175 @@
+{
+  "note": "Synthetic data only. All people and IDs are fictitious.",
+  "bills": [
+    {
+      "file": "bill_health_clean_01.pdf",
+      "sha256": "bd4e035f42b4f667b1c39bd8f209633cf5964e60e18c63ba2674d1d293356b9e",
+      "scanned": false,
+      "claim_type": "HEALTH",
+      "rotation_degrees": 0.0,
+      "pii": {
+        "CLAIMANT": [
+          "Jordan Whitfield"
+        ],
+        "PERSON": [
+          "Elena Marsh"
+        ],
+        "DOB": [
+          "1984-03-12"
+        ],
+        "ID": [
+          "SYN-900-12-3456"
+        ],
+        "PHONE": [
+          "(202) 555-0143"
+        ],
+        "EMAIL": [
+          "jordan.whitfield@example.org"
+        ],
+        "ADDRESS": [
+          "14 Alder Lane, Springfield"
+        ],
+        "ACCOUNT": [
+          "9000 1111 2222 3333"
+        ]
+      },
+      "facts": [
+        "INV-H-2026-0101",
+        "2026-01-15",
+        "POL-1001",
+        "fracture of left wrist",
+        "1250.50"
+      ]
+    },
+    {
+      "file": "bill_health_noisy_02.pdf",
+      "sha256": "f5a75ec8371abf967e5f8dc4eec0be8c262a6f4c6363226d5de22de5ba707a34",
+      "scanned": true,
+      "claim_type": "HEALTH",
+      "rotation_degrees": -2.4,
+      "pii": {
+        "CLAIMANT": [
+          "Priya Raman"
+        ],
+        "PERSON": [
+          "Samuel Okoro"
+        ],
+        "DOB": [
+          "1991-07-25"
+        ],
+        "ID": [
+          "900-45-6789"
+        ],
+        "PHONE": [
+          "(202) 555-0178"
+        ],
+        "EMAIL": [
+          "priya.raman@example.org"
+        ]
+      },
+      "facts": [
+        "INV-H-2026-0202",
+        "2026-02-03",
+        "POL-1002",
+        "Acute appendicitis",
+        "3000.00"
+      ]
+    },
+    {
+      "file": "bill_health_noisy_02.png",
+      "sha256": "00778d6cb02230e4384f0d81a6479c80762ce20fe5c6c90c28797b37a297a01d",
+      "scanned": true,
+      "claim_type": "HEALTH",
+      "rotation_degrees": -2.4,
+      "pii": {
+        "CLAIMANT": [
+          "Priya Raman"
+        ],
+        "PERSON": [
+          "Samuel Okoro"
+        ],
+        "DOB": [
+          "1991-07-25"
+        ],
+        "ID": [
+          "900-45-6789"
+        ],
+        "PHONE": [
+          "(202) 555-0178"
+        ],
+        "EMAIL": [
+          "priya.raman@example.org"
+        ]
+      },
+      "facts": [
+        "INV-H-2026-0202",
+        "2026-02-03",
+        "POL-1002",
+        "Acute appendicitis",
+        "3000.00"
+      ]
+    },
+    {
+      "file": "bill_auto_noisy_03.pdf",
+      "sha256": "0f5db74524539980b75382e6730a1977e8facd7e70da6b50d9ad2d4aaed0d75c",
+      "scanned": true,
+      "claim_type": "AUTO",
+      "rotation_degrees": 1.9,
+      "pii": {
+        "CLAIMANT": [
+          "Marcus Delgado"
+        ],
+        "PERSON": [
+          "Hannah Brooks"
+        ],
+        "PHONE": [
+          "(202) 555-0196"
+        ],
+        "EMAIL": [
+          "marcus.delgado@example.org"
+        ],
+        "VEHICLE": [
+          "SYN 4821"
+        ]
+      },
+      "facts": [
+        "EST-A-2026-0303",
+        "2026-02-18",
+        "POL-2001",
+        "Rear bumper",
+        "1575.00"
+      ]
+    },
+    {
+      "file": "bill_auto_noisy_03.png",
+      "sha256": "f7e9d30ffba38bf67c5195cb079e9955afecd082ecb03e14c41aa9ae3956fa17",
+      "scanned": true,
+      "claim_type": "AUTO",
+      "rotation_degrees": 1.9,
+      "pii": {
+        "CLAIMANT": [
+          "Marcus Delgado"
+        ],
+        "PERSON": [
+          "Hannah Brooks"
+        ],
+        "PHONE": [
+          "(202) 555-0196"
+        ],
+        "EMAIL": [
+          "marcus.delgado@example.org"
+        ],
+        "VEHICLE": [
+          "SYN 4821"
+        ]
+      },
+      "facts": [
+        "EST-A-2026-0303",
+        "2026-02-18",
+        "POL-2001",
+        "Rear bumper",
+        "1575.00"
+      ]
+    }
+  ]
+}

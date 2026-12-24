@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Uploaded documents (raw PII)
+/data/
+
 # Python
 __pycache__/
 *.py[cod]

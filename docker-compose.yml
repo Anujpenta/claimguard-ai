@@ -1,10 +1,14 @@
 name: claimguard
 
 x-app: &app
-  build: .
+  build:
+    context: .
+    target: runtime
   image: claimguard-ai:local
   restart: unless-stopped
-  environment:
+  volumes:
+    - attachments:/data/attachments
+  environment: &app-env
     DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
     REDIS_URL: redis://redis:6379/0
     RATE_LIMIT_CAPACITY: ${RATE_LIMIT_CAPACITY:-10}
@@ -12,6 +16,8 @@ x-app: &app
     IDEMPOTENCY_TTL_SECONDS: ${IDEMPOTENCY_TTL_SECONDS:-86400}
     STALE_PENDING_SECONDS: ${STALE_PENDING_SECONDS:-30}
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    STORAGE_ROOT: /data/attachments
+    MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10485760}
   depends_on:
     postgres:
       condition: service_healthy
@@ -67,13 +73,36 @@ services:
   worker:
     <<: *app
     command: ["python", "-m", "claimguard.workers.intake_worker"]
+    environment:
+      <<: *app-env
+      # Only the worker can encrypt or decrypt vault entries; the API never gets the key.
+      PII_VAULT_PEPPER: ${PII_VAULT_PEPPER:?add PII_VAULT_PEPPER to .env (see .env.example)}
     healthcheck:
-      # The worker touches this file after every successful loop.
-      test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/claimguard-worker.heartbeat') > 30)"]
+      # Touched after every loop and before each document. OCR of one document may take 120 s.
+      test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/claimguard-worker.heartbeat') > 180)"]
       interval: 5s
       timeout: 5s
       retries: 10
 
+  # Run with: docker compose run --rm tests
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    image: claimguard-ai:test
+    volumes:
+      - .:/app
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
+  attachments:
   pgdata:
   redisdata:

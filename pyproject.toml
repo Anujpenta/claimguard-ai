@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "claimguard-ai"
-version = "0.1.0"
+version = "0.2.0"
 description = "Auditable, privacy-first claims intake and triage"
 requires-python = ">=3.11"
 dependencies = [
@@ -12,13 +12,24 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
+    "python-multipart>=0.0.18",
     # asyncpg rather than psycopg: async psycopg cannot run on Windows' default event loop.
     "asyncpg>=0.30",
     "redis>=5.0",
+    "cryptography>=43",
+    # Document extraction. pypdfium2 renders scanned PDF pages to images for OCR.
+    "pypdf>=5.0",
+    "pypdfium2>=4.30",
+    "pillow>=10.1",
+    "numpy>=1.26",
+    "opencv-python-headless>=4.10",
+    "pytesseract>=0.3.13",
+    # The en_core_web_lg model is installed separately; see Dockerfile.
+    "spacy>=3.8,<3.9",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "httpx>=0.27"]
+dev = ["pytest>=8.0", "httpx>=0.27", "fpdf2>=2.8", "ruff>=0.8", "mypy>=1.13", "asyncpg-stubs"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/claimguard"]
@@ -26,3 +37,21 @@ packages = ["src/claimguard"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# One detection pattern per line is easier to review than wrapped regexes.
+"src/claimguard/ingestion/redactor.py" = ["E501"]
+
+[tool.mypy]
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["pypdfium2.*", "pytesseract.*"]
+ignore_missing_imports = true
