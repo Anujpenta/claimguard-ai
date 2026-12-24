@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     # Needed by the worker only, so the API can start without it. Vault checks its length.
     pii_vault_pepper: SecretStr | None = None
 
+    # API keys as "actor_id:role:key", comma-separated. Without any, review endpoints refuse all.
+    auth_api_keys: SecretStr | None = None
+    # Lets requests without a key act as "intake" on the intake endpoints. Turn off outside demos.
+    auth_anonymous_intake: bool = True
+
     # "gemini" makes live, billable calls. "replay" returns recorded Gemini replies for the demo
     # claims, free and offline. "fake" is a simple offline stand-in, used by the tests.
     gemini_provider: Literal["fake", "replay", "gemini"] = "fake"

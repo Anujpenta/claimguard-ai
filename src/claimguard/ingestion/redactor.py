@@ -11,8 +11,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
-import spacy
-
 Tokenise = Callable[[str, str], str]
 
 # Highest priority first: decides the type when overlapping matches are merged.
@@ -63,6 +61,10 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("ID", r"(?<![\w.#-])(?P<v>\d{9,18})(?![\w.-])"),
     )
 )  # fmt: skip
+
+_INVOICE_NUMBER = re.compile(
+    r"(?i)\b(?:invoice|bill|receipt|estimate)[ \t]*(?:number|no|num|#)?[ \t]*[.:#]+[ \t]*(?P<v>\d+)\b"
+)
 
 # Only initials and titles keep their full stop. After any other word it ends the sentence.
 _DOTTED = r"(?:[^\W\d_]|(?i:Dr|Mr|Mrs|Ms|Jr|Sr|St))\."
@@ -209,6 +211,13 @@ def find_residual(text: str) -> dict[str, int]:
     return dict(sorted(found.items()))
 
 
+def find_labelled(text: str, *, names: bool = True) -> list[str]:
+    """Types of PII found by patterns alone. Fast, but misses names without a label or title."""
+    masked = _TOKEN.sub(lambda match: "\u2588" * len(match.group()), text)
+    spans = _match_patterns(masked, names=names)
+    return sorted({span.type for span in spans if any(c.isalnum() for c in span.value)})
+
+
 def strip_tokens(text: str) -> str:
     """Drop surrogate tokens, which carry no meaning for search."""
     return _TOKEN.sub(" ", text)
@@ -220,23 +229,34 @@ def _lowercase_parts(claimant_name: str | None) -> frozenset[str]:
 
 @lru_cache(maxsize=1)
 def _ner() -> Any:
+    # Imported here because the API uses this module without NER, and spaCy is large.
+    import spacy
+
     return spacy.load("en_core_web_lg", exclude=["parser", "tagger", "attribute_ruler", "lemmatizer"])
 
 
 def _detect(text: str) -> Iterator[_Span]:
-    for kind, pattern in _PATTERNS:
-        for match in pattern.finditer(text):
-            value = match["v"].rstrip(" .,;")
-            # Identifiers always contain a digit; this rejects "card payment" and similar.
-            if value and (kind in ("EMAIL", "ADDRESS") or any(c.isdigit() for c in value)):
-                yield _Span(match.start("v"), match.start("v") + len(value), kind, value)
-    for kind, pattern in _NAME_PATTERNS:
-        for match in pattern.finditer(text):
-            yield from _name_span(text, match.start("v"), match.end("v"), kind)
+    yield from _match_patterns(text)
     for start, end in _find_people(text):
         for line in text[start:end].splitlines(keepends=True):
             yield from _name_span(text, start, start + len(line), "PERSON")
             start += len(line)
+
+
+def _match_patterns(text: str, *, names: bool = True) -> Iterator[_Span]:
+    invoices = {match.start("v") for match in _INVOICE_NUMBER.finditer(text)}
+    for kind, pattern in _PATTERNS:
+        for match in pattern.finditer(text):
+            value = match["v"].rstrip(" .,;")
+            # A long invoice number is not personal, and fraud checks need it.
+            if match.start("v") in invoices and value.isdigit():
+                continue
+            # Identifiers always contain a digit; this rejects "card payment" and similar.
+            if value and (kind in ("EMAIL", "ADDRESS") or any(c.isdigit() for c in value)):
+                yield _Span(match.start("v"), match.start("v") + len(value), kind, value)
+    for kind, pattern in _NAME_PATTERNS if names else ():
+        for match in pattern.finditer(text):
+            yield from _name_span(text, match.start("v"), match.end("v"), kind)
 
 
 def _find_people(text: str) -> Iterator[tuple[int, int]]:

@@ -13,9 +13,17 @@ import asyncpg
 from asyncpg.pool import PoolConnectionProxy
 
 from claimguard.api.schemas import ClaimCreate
+from claimguard.auth import Actor, Role
 from claimguard.storage import StoredFile
 
 NARRATIVE_MOVED = "[REDACTED_MOVED_TO_VAULT]"
+
+# Submitted, with every text redacted. Expects the claims alias "c" and the claim ID as $1.
+_READY_TO_DECIDE = """
+    c.claim_id = $1 AND c.status = 'SUBMITTED' AND c.pii_vaulted_at IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM claim_attachments a
+                    WHERE a.claim_id = c.claim_id AND a.ocr_engine IS NULL)
+"""
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -24,9 +32,14 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
     )
 
 
-async def create_pool(database_url: str) -> asyncpg.Pool:
+async def create_pool(database_url: str, *, read_only: bool = False) -> asyncpg.Pool:
     return await asyncpg.create_pool(
-        database_url, min_size=1, max_size=10, command_timeout=10, init=_init_connection
+        database_url,
+        min_size=1,
+        max_size=10,
+        command_timeout=10,
+        init=_init_connection,
+        server_settings={"default_transaction_read_only": "on"} if read_only else None,
     )
 
 
@@ -99,17 +112,24 @@ async def find_by_idempotency_key(pool: asyncpg.Pool, key: str) -> asyncpg.Recor
     )
 
 
-async def get_claim(
-    pool: asyncpg.Pool, claim_id: UUID
-) -> (
-    tuple[asyncpg.Record, list[asyncpg.Record], list[asyncpg.Record], asyncpg.Record | None] | None
-):
-    """Return claim metadata, attachments, audit events and the latest run, never raw text."""
+@dataclass(frozen=True)
+class ClaimView:
+    claim: asyncpg.Record
+    attachments: list[asyncpg.Record]
+    events: list[asyncpg.Record]
+    latest_run: asyncpg.Record | None
+    latest_assessment: asyncpg.Record | None
+    human_decisions: list[asyncpg.Record]
+
+
+async def get_claim(pool: asyncpg.Pool, claim_id: UUID) -> ClaimView | None:
+    """Return everything a reviewer may see about a claim, never raw text."""
     async with pool.acquire() as conn:
         claim = await conn.fetchrow(
             """
             SELECT claim_id, policy_id, claim_type, incident_date, claimed_amount, status,
-                   redacted_narrative, redaction_summary, created_at, updated_at, submitted_at
+                   redacted_narrative, redaction_summary, created_at, updated_at, submitted_at,
+                   risk_band, queue_priority
             FROM claims WHERE claim_id = $1
             """,
             claim_id,
@@ -141,7 +161,26 @@ async def get_claim(
             """,
             claim_id,
         )
-        return claim, attachments, events, latest_run
+        latest_assessment = await conn.fetchrow(
+            """
+            SELECT t.assessment_id, t.run_id, t.risk_band, t.risk_score, t.priority,
+                   t.recommended_action, t.triggered_rules, t.mcp_tool_calls, t.created_at
+            FROM claims c JOIN triage_assessments t ON t.assessment_id = c.latest_assessment_id
+            WHERE c.claim_id = $1
+            """,
+            claim_id,
+        )
+        human_decisions = await conn.fetch(
+            """
+            SELECT decision_id, assessment_id, actor_id, actor_role, decision, approved_amount,
+                   rationale, created_at
+            FROM human_decisions WHERE claim_id = $1 ORDER BY created_at, decision_id
+            """,
+            claim_id,
+        )
+        return ClaimView(
+            claim, attachments, events, latest_run, latest_assessment, human_decisions
+        )
 
 
 async def claim_exists(pool: asyncpg.Pool, claim_id: UUID) -> bool:
@@ -242,7 +281,11 @@ async def load_for_redaction(
 ) -> tuple[asyncpg.Record, list[asyncpg.Record], list[asyncpg.Record]] | None:
     """Return (claim, attachments, vaulted raw texts), or None if nothing needs processing."""
     claim = await conn.fetchrow(
-        "SELECT narrative, claimant_name, pii_vaulted_at, status FROM claims WHERE claim_id = $1",
+        """
+        SELECT narrative, claimant_name, pii_vaulted_at, status, redacted_narrative,
+               redaction_summary
+        FROM claims WHERE claim_id = $1
+        """,
         claim_id,
     )
     # A claim in redaction review waits until it is resubmitted.
@@ -250,7 +293,7 @@ async def load_for_redaction(
         return None
     attachments = await conn.fetch(
         """
-        SELECT attachment_id, content_type, storage_uri, ocr_engine
+        SELECT attachment_id, content_type, storage_uri, ocr_engine, extracted_text_redacted
         FROM claim_attachments WHERE claim_id = $1 ORDER BY created_at, attachment_id
         """,
         claim_id,
@@ -342,13 +385,13 @@ async def save_redaction_failure(conn: PoolConnectionProxy, claim_id: UUID, reas
 
 @dataclass(frozen=True)
 class Submission:
-    # "accepted", "in_progress", "already_decided", "unknown_policy" or "not_found"
+    # "accepted", "in_progress", "already_decided", "closed", "unknown_policy" or "not_found"
     outcome: str
     submitted_at: datetime | None = None
 
 
 async def submit_claim(
-    pool: asyncpg.Pool, claim_id: UUID, *, rerun: bool, request_id: str
+    pool: asyncpg.Pool, claim_id: UUID, *, rerun: bool, request_id: str, actor: Actor
 ) -> Submission:
     """Mark a claim ready for adjudication, if its policy is known and it is not decided yet."""
     async with pool.acquire() as conn, conn.transaction():
@@ -364,10 +407,14 @@ async def submit_claim(
             return Submission("not_found")
         if claim["status"] == "SUBMITTED":
             return Submission("in_progress", claim["submitted_at"])
+        # Not even a rerun may undo a human decision, or pull a claim back out of SIU.
+        if claim["status"] in ("APPROVED", "REJECTED", "ESCALATED_TO_SIU"):
+            return Submission("closed", claim["submitted_at"])
         if claim["status"] not in ("PENDING", "QUEUED_FOR_PROCESSING") and not rerun:
             return Submission("already_decided", claim["submitted_at"])
         if not await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM policies WHERE policy_id = $1 AND status = 'ACTIVE')",
+            # An inactive policy is accepted: triage flags it as high risk for a human.
+            "SELECT EXISTS (SELECT 1 FROM policies WHERE policy_id = $1)",
             claim["policy_id"],
         ):
             return Submission("unknown_policy")
@@ -384,9 +431,102 @@ async def submit_claim(
             request_id=request_id,
             stage="adjudication",
             event_type="CLAIM_SUBMITTED",
-            details={"from": claim["status"], "to": "SUBMITTED", "rerun": rerun},
+            details={"from": claim["status"], "to": "SUBMITTED", "rerun": rerun, **actor.audit},
         )
         return Submission("accepted", submitted_at)
+
+
+@dataclass(frozen=True)
+class TriageWork:
+    claim: asyncpg.Record
+    bill_texts: list[str]
+    # Set if this submission was already assessed.
+    assessment_id: UUID | None
+
+
+async def load_for_triage(conn: PoolConnectionProxy, claim_id: UUID) -> TriageWork | None:
+    """Load a submitted, fully redacted claim, or None if it is not ready."""
+    claim = await conn.fetchrow(
+        f"""
+        SELECT policy_id, incident_date, claimed_amount, submitted_at FROM claims c
+        WHERE {_READY_TO_DECIDE}
+        """,
+        claim_id,
+    )
+    if claim is None:
+        return None
+    bills = await conn.fetch(
+        """
+        SELECT extracted_text_redacted AS text FROM claim_attachments
+        WHERE claim_id = $1 AND extracted_text_redacted IS NOT NULL
+        ORDER BY created_at, attachment_id
+        """,
+        claim_id,
+    )
+    assessment_id = await conn.fetchval(
+        """
+        SELECT assessment_id FROM triage_assessments
+        WHERE claim_id = $1 AND created_at >= $2 ORDER BY created_at DESC LIMIT 1
+        """,
+        claim_id,
+        claim["submitted_at"],
+    )
+    return TriageWork(claim, [row["text"] for row in bills], assessment_id)
+
+
+@dataclass(frozen=True)
+class TriageRecord:
+    assessment_id: UUID
+    risk_band: str
+    risk_score: int
+    priority: str
+    recommended_action: str
+    triggered_rules: list[dict[str, Any]]
+    mcp_tool_calls: list[dict[str, Any]]
+
+
+async def save_triage(conn: PoolConnectionProxy, claim_id: UUID, record: TriageRecord) -> None:
+    """Store an assessment. The claim stays SUBMITTED until adjudication finishes."""
+    await conn.execute(
+        """
+        INSERT INTO triage_assessments (assessment_id, claim_id, risk_band, risk_score, priority,
+                                        recommended_action, triggered_rules, mcp_tool_calls)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        """,
+        record.assessment_id,
+        claim_id,
+        record.risk_band,
+        record.risk_score,
+        record.priority,
+        record.recommended_action,
+        record.triggered_rules,
+        record.mcp_tool_calls,
+    )
+    await conn.execute(
+        """
+        UPDATE claims SET risk_band = $2, queue_priority = $3, latest_assessment_id = $4,
+                          updated_at = NOW()
+        WHERE claim_id = $1
+        """,
+        claim_id,
+        record.risk_band,
+        record.priority,
+        record.assessment_id,
+    )
+    await _append_audit(
+        conn,
+        claim_id=claim_id,
+        request_id=await _submit_request_id(conn, claim_id),
+        stage="triage",
+        event_type="TRIAGE_COMPLETED",
+        details={
+            "assessment_id": str(record.assessment_id),
+            "risk_band": record.risk_band,
+            "risk_score": record.risk_score,
+            "triggered_rules": [hit["rule"] for hit in record.triggered_rules],
+            "mcp_tool_calls": record.mcp_tool_calls,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -405,12 +545,10 @@ async def load_for_adjudication(
     Selects no raw column: the vault rows are encrypted and used only to check outgoing text.
     """
     claim = await conn.fetchrow(
-        """
+        f"""
         SELECT policy_id, claim_type, incident_date, claimed_amount, redacted_narrative
         FROM claims c
-        WHERE claim_id = $1 AND status = 'SUBMITTED' AND pii_vaulted_at IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM claim_attachments a
-                          WHERE a.claim_id = c.claim_id AND a.ocr_engine IS NULL)
+        WHERE {_READY_TO_DECIDE}
         """,
         claim_id,
     )
@@ -466,20 +604,14 @@ async def save_adjudication(
     event_type: str,
     details: dict[str, Any],
     run: AdjudicationRun | None,
+    assessment_id: UUID | None = None,
 ) -> None:
-    """Record the outcome. Call inside try_claim_lock."""
-    # The ID of the submit request that led to this outcome.
-    request_id = str(
-        await conn.fetchval(
-            """
-            SELECT request_id FROM audit_events
-            WHERE claim_id = $1 AND event_type = 'CLAIM_SUBMITTED'
-            ORDER BY event_id DESC LIMIT 1
-            """,
-            claim_id,
-        )
-        or "unknown"
-    )
+    """Record the outcome. Call inside try_claim_lock.
+
+    With a triage assessment, the claim then waits for a human whatever the outcome was. The
+    outcome itself stays visible in the audit trail.
+    """
+    request_id = await _submit_request_id(conn, claim_id)
     if run is not None:
         await conn.execute(
             """
@@ -519,6 +651,220 @@ async def save_adjudication(
         event_type=event_type,
         details={"status": status, **details},
     )
+    if assessment_id is None:
+        return
+    if run is not None:
+        await conn.execute(
+            "UPDATE triage_assessments SET run_id = $2 WHERE assessment_id = $1",
+            assessment_id,
+            run.run_id,
+        )
+    if status != "NEEDS_REDACTION_REVIEW":
+        await _set_status(conn, claim_id, "PENDING_HUMAN_APPROVAL")
+        await _append_audit(
+            conn,
+            claim_id=claim_id,
+            request_id=request_id,
+            stage="review",
+            event_type="AWAITING_HUMAN_APPROVAL",
+            details={"from": status, "to": "PENDING_HUMAN_APPROVAL"},
+        )
+
+
+async def list_review_queue(
+    pool: asyncpg.Pool, *, statuses: Sequence[str], limit: int
+) -> list[asyncpg.Record]:
+    return await pool.fetch(
+        """
+        SELECT c.claim_id, c.status, c.queue_priority, c.risk_band, t.risk_score,
+               t.recommended_action, r.verdict, c.policy_id, c.claim_type, c.claimed_amount,
+               c.incident_date, c.created_at
+        FROM claims c
+        LEFT JOIN triage_assessments t ON t.assessment_id = c.latest_assessment_id
+        -- The run behind this assessment, not an older one.
+        LEFT JOIN adjudication_runs r ON r.run_id = t.run_id
+        WHERE c.status = ANY($1)
+        ORDER BY CASE c.queue_priority WHEN 'URGENT' THEN 0 WHEN 'ELEVATED' THEN 1 ELSE 2 END,
+                 c.created_at, c.claim_id
+        LIMIT $2
+        """,
+        list(statuses),
+        limit,
+    )
+
+
+@dataclass(frozen=True)
+class DecisionResult:
+    # "recorded", "not_found", "not_reviewable", "siu_required" or "amount_too_high"
+    outcome: str
+    decision_id: UUID | None = None
+    status: str | None = None
+
+
+async def record_decision(
+    pool: asyncpg.Pool,
+    claim_id: UUID,
+    *,
+    decision: str,
+    approved_amount: Decimal | None,
+    rationale: str,
+    actor: Actor,
+    request_id: str,
+) -> DecisionResult:
+    async with pool.acquire() as conn, conn.transaction():
+        # The row lock makes simultaneous decisions take turns; the second one is refused.
+        claim = await conn.fetchrow(
+            """
+            SELECT status, risk_band, claimed_amount, latest_assessment_id FROM claims
+            WHERE claim_id = $1 FOR NO KEY UPDATE
+            """,
+            claim_id,
+        )
+        if claim is None:
+            return DecisionResult("not_found")
+        status = claim["status"]
+        if status != "PENDING_HUMAN_APPROVAL" and not (
+            status == "ESCALATED_TO_SIU" and decision != "ESCALATED_TO_SIU"
+        ):
+            return DecisionResult("not_reviewable", status=status)
+        needs_siu = (
+            claim["risk_band"] not in ("LOW", "MEDIUM")
+            or status == "ESCALATED_TO_SIU"
+            or decision == "ESCALATED_TO_SIU"
+        )
+        if needs_siu and actor.role not in (Role.SIU_REVIEWER, Role.ADMIN):
+            return DecisionResult("siu_required")
+        if approved_amount is not None and approved_amount > claim["claimed_amount"]:
+            return DecisionResult("amount_too_high")
+
+        decision_id = uuid4()
+        await conn.execute(
+            """
+            INSERT INTO human_decisions (decision_id, claim_id, assessment_id, actor_id, actor_role,
+                                         decision, approved_amount, rationale)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            """,
+            decision_id,
+            claim_id,
+            claim["latest_assessment_id"],
+            actor.actor_id,
+            actor.role.value,
+            decision,
+            approved_amount,
+            rationale,
+        )
+        await _set_status(conn, claim_id, decision)
+        await _append_audit(
+            conn,
+            claim_id=claim_id,
+            request_id=request_id,
+            stage="review",
+            event_type="HUMAN_DECISION",
+            details={
+                "decision_id": str(decision_id),
+                "decision": decision,
+                "from": status,
+                "risk_band": claim["risk_band"],
+                **actor.audit,
+            },
+        )
+        return DecisionResult("recorded", decision_id, decision)
+
+
+async def reopen_claim(
+    pool: asyncpg.Pool, claim_id: UUID, *, rationale: str, actor: Actor, request_id: str
+) -> str | None:
+    """Reopen a closed claim. Returns its previous status, or None if there is no such claim.
+
+    Only APPROVED and REJECTED claims change. Earlier decisions stay on record.
+    """
+    async with pool.acquire() as conn, conn.transaction():
+        status = await conn.fetchval(
+            "SELECT status FROM claims WHERE claim_id = $1 FOR NO KEY UPDATE", claim_id
+        )
+        if status in ("APPROVED", "REJECTED"):
+            await _set_status(conn, claim_id, "QUEUED_FOR_PROCESSING")
+            await _append_audit(
+                conn,
+                claim_id=claim_id,
+                request_id=request_id,
+                stage="review",
+                event_type="CLAIM_REOPENED",
+                details={
+                    "from": status,
+                    "to": "QUEUED_FOR_PROCESSING",
+                    "rationale": rationale,
+                    **actor.audit,
+                },
+            )
+        return str(status) if status else None
+
+
+async def override_redaction(
+    pool: asyncpg.Pool,
+    claim_id: UUID,
+    *,
+    narrative: str,
+    attachments: dict[UUID, str],
+    actor: Actor,
+    request_id: str,
+) -> str:
+    """Store human-corrected text. Returns "saved", "not_found", "not_in_review" or
+    "unknown_attachment"."""
+    async with pool.acquire() as conn, conn.transaction():
+        status = await conn.fetchval(
+            "SELECT status FROM claims WHERE claim_id = $1 FOR NO KEY UPDATE", claim_id
+        )
+        if status is None:
+            return "not_found"
+        if status != "NEEDS_REDACTION_REVIEW":
+            return "not_in_review"
+        known = await conn.fetchval(
+            """
+            SELECT count(*) FROM claim_attachments
+            WHERE claim_id = $1 AND attachment_id = ANY($2)
+            """,
+            claim_id,
+            list(attachments),
+        )
+        if known != len(attachments):
+            return "unknown_attachment"
+        # The marks tell the worker to keep this text if it redacts the claim again.
+        await conn.execute(
+            """
+            UPDATE claims
+            SET redacted_narrative = $2, status = 'QUEUED_FOR_PROCESSING', updated_at = NOW(),
+                redaction_summary = redaction_summary || '{"narrative_corrected": true}'::jsonb
+            WHERE claim_id = $1
+            """,
+            claim_id,
+            narrative,
+        )
+        await conn.executemany(
+            """
+            UPDATE claim_attachments
+            SET extracted_text_redacted = $2,
+                ocr_engine = CASE WHEN ocr_engine IS NULL OR ocr_engine = 'failed' THEN 'human'
+                                  WHEN ocr_engine LIKE '%human' THEN ocr_engine
+                                  ELSE ocr_engine || '+human' END
+            WHERE attachment_id = $1
+            """,
+            list(attachments.items()),
+        )
+        await _append_audit(
+            conn,
+            claim_id=claim_id,
+            request_id=request_id,
+            stage="redaction",
+            event_type="REDACTION_REVIEWED",
+            details={
+                "from": status,
+                "to": "QUEUED_FOR_PROCESSING",
+                "corrected_attachments": len(attachments),
+                **actor.audit,
+            },
+        )
+        return "saved"
 
 
 async def _set_status(conn: PoolConnectionProxy, claim_id: UUID, status: str) -> None:
@@ -551,6 +897,18 @@ async def _intake_request_id(conn: PoolConnectionProxy, claim_id: UUID) -> str:
     """The intake request ID is carried forward so one ID traces a claim across stages."""
     request_id = await conn.fetchval(
         "SELECT request_id FROM audit_events WHERE claim_id = $1 ORDER BY event_id LIMIT 1",
+        claim_id,
+    )
+    return str(request_id or "unknown")
+
+
+async def _submit_request_id(conn: PoolConnectionProxy, claim_id: UUID) -> str:
+    """The ID of the latest submit request, which triage and adjudication carry forward."""
+    request_id = await conn.fetchval(
+        """
+        SELECT request_id FROM audit_events
+        WHERE claim_id = $1 AND event_type = 'CLAIM_SUBMITTED' ORDER BY event_id DESC LIMIT 1
+        """,
         claim_id,
     )
     return str(request_id or "unknown")

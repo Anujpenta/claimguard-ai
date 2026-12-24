@@ -200,8 +200,13 @@ class AdjudicationService:
     def ready(self) -> bool:
         return self._embedder is not None and self._model is not None
 
-    async def run(self, pool: asyncpg.Pool, claim_id: UUID) -> str | None:
-        """Adjudicate a submitted claim. Returns its new status, or None if it is not ready."""
+    async def run(
+        self, pool: asyncpg.Pool, claim_id: UUID, assessment_id: UUID | None = None
+    ) -> str | None:
+        """Adjudicate a submitted claim. Returns the outcome, or None if it is not ready.
+
+        With a triage assessment, the claim then moves on to PENDING_HUMAN_APPROVAL.
+        """
         async with db.try_claim_lock(pool, claim_id) as conn:
             if conn is None:
                 return None
@@ -222,6 +227,7 @@ class AdjudicationService:
                 event_type=outcome.event_type,
                 details=outcome.details,
                 run=outcome.run,
+                assessment_id=assessment_id,
             )
             return outcome.status
 

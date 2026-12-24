@@ -8,11 +8,11 @@ import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import asyncpg
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
@@ -20,16 +20,27 @@ from starlette.datastructures import UploadFile
 
 from claimguard import db
 from claimguard.api.schemas import (
+    AdjudicationOutcome,
     AdjudicationRunResponse,
+    AssessmentResponse,
     AttachmentResponse,
     AuditEvent,
     ClaimAcceptedResponse,
     ClaimCreate,
     ClaimDetailResponse,
+    DecisionRequest,
+    DecisionResponse,
     HealthResponse,
+    HumanDecisionResponse,
+    RedactionOverrideRequest,
+    ReopenRequest,
+    ReviewQueueItem,
+    StatusResponse,
     SubmitResponse,
 )
+from claimguard.auth import Actor, KeyRing, Role, allow_intake, require_role
 from claimguard.config import Settings
+from claimguard.ingestion import redactor
 from claimguard.redis_client import RedisClient
 from claimguard.storage import AttachmentStorage, UnsupportedFileType
 
@@ -205,16 +216,26 @@ async def _upload_attachment(
 
 
 async def _submit_claim(
-    claim_id: UUID, request: Request, response: Response, rerun: bool = False
+    claim_id: UUID,
+    request: Request,
+    response: Response,
+    actor: Annotated[Actor, Depends(allow_intake)],
+    rerun: bool = False,
 ) -> SubmitResponse:
     """Queue a claim for adjudication. Use rerun=true to decide it again, e.g. after new bills."""
     submission = await db.submit_claim(
-        request.app.state.pool, claim_id, rerun=rerun, request_id=request.state.request_id
+        request.app.state.pool,
+        claim_id,
+        rerun=rerun,
+        request_id=request.state.request_id,
+        actor=actor,
     )
     if submission.outcome == "not_found":
         raise HTTPException(404, "Claim not found")
     if submission.outcome == "unknown_policy":
-        raise HTTPException(422, "The claim's policy_id does not match an active policy")
+        raise HTTPException(422, "The claim's policy_id does not match a known policy")
+    if submission.outcome == "closed":
+        raise HTTPException(409, "Claim is decided or with SIU; an admin can reopen it")
     if submission.outcome == "already_decided":
         raise HTTPException(409, "Claim was already processed; use rerun=true to run it again")
     if submission.outcome == "in_progress":
@@ -233,13 +254,127 @@ async def _get_claim(claim_id: UUID, request: Request) -> ClaimDetailResponse:
     found = await db.get_claim(request.app.state.pool, claim_id)
     if found is None:
         raise HTTPException(404, "Claim not found")
-    claim, attachments, events, latest_run = found
-    return ClaimDetailResponse(
-        **dict(claim),
-        latest_run=AdjudicationRunResponse(**dict(latest_run)) if latest_run else None,
-        attachments=[AttachmentResponse(**dict(row)) for row in attachments],
-        audit_events=[AuditEvent(**dict(event)) for event in events],
+    outcome: dict[str, Any] = next(
+        (event["details"] for event in reversed(found.events) if event["stage"] == "adjudication"),
+        {},
     )
+    return ClaimDetailResponse(
+        **dict(found.claim),
+        # A submit event is also in this stage, but has no outcome yet.
+        adjudication=AdjudicationOutcome(outcome=outcome["status"], reason=outcome.get("reason"))
+        if "status" in outcome
+        else None,
+        latest_run=AdjudicationRunResponse(**dict(found.latest_run)) if found.latest_run else None,
+        latest_assessment=AssessmentResponse(**dict(found.latest_assessment))
+        if found.latest_assessment
+        else None,
+        human_decisions=[HumanDecisionResponse(**dict(row)) for row in found.human_decisions],
+        attachments=[AttachmentResponse(**dict(row)) for row in found.attachments],
+        audit_events=[AuditEvent(**dict(event)) for event in found.events],
+    )
+
+
+async def _review_queue(
+    request: Request,
+    status: Annotated[
+        list[Literal["PENDING_HUMAN_APPROVAL", "NEEDS_REDACTION_REVIEW", "ESCALATED_TO_SIU"]],
+        Query(description="Escalated claims are listed only when asked for."),
+    ] = ["PENDING_HUMAN_APPROVAL", "NEEDS_REDACTION_REVIEW"],  # noqa: B006
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[ReviewQueueItem]:
+    """Claims waiting for a person: most urgent first, then oldest first."""
+    rows = await db.list_review_queue(request.app.state.pool, statuses=status, limit=limit)
+    return [ReviewQueueItem(**dict(row)) for row in rows]
+
+
+async def _decide(
+    claim_id: UUID,
+    body: DecisionRequest,
+    request: Request,
+    actor: Annotated[Actor, Depends(require_role(Role.ADJUSTER, Role.SIU_REVIEWER, Role.ADMIN))],
+) -> DecisionResponse:
+    """Record a human decision. HIGH risk and SIU cases need an siu_reviewer or admin."""
+    _refuse_pii("rationale", body.rationale, names=False)
+    result = await db.record_decision(
+        request.app.state.pool,
+        claim_id,
+        decision=body.decision,
+        approved_amount=body.approved_amount,
+        rationale=body.rationale,
+        actor=actor,
+        request_id=request.state.request_id,
+    )
+    if result.outcome == "not_found":
+        raise HTTPException(404, "Claim not found")
+    if result.outcome == "siu_required":
+        raise HTTPException(403, "Requires role: siu_reviewer, admin")
+    if result.outcome == "not_reviewable":
+        raise HTTPException(409, f"Claim is {result.status}, not awaiting this decision")
+    if result.outcome == "amount_too_high":
+        raise HTTPException(422, "approved_amount exceeds the claimed amount")
+    assert result.decision_id is not None and result.status is not None
+    return DecisionResponse(
+        claim_id=claim_id, status=result.status, decision_id=result.decision_id
+    )
+
+
+async def _reopen(
+    claim_id: UUID,
+    body: ReopenRequest,
+    request: Request,
+    actor: Annotated[Actor, Depends(require_role(Role.ADMIN))],
+) -> StatusResponse:
+    """Reopen an approved or rejected claim, so that it can be submitted again."""
+    _refuse_pii("rationale", body.rationale, names=False)
+    previous = await db.reopen_claim(
+        request.app.state.pool,
+        claim_id,
+        rationale=body.rationale,
+        actor=actor,
+        request_id=request.state.request_id,
+    )
+    if previous is None:
+        raise HTTPException(404, "Claim not found")
+    if previous not in ("APPROVED", "REJECTED"):
+        raise HTTPException(409, f"Claim is {previous}; only decided claims can be reopened")
+    return StatusResponse(claim_id=claim_id, status="QUEUED_FOR_PROCESSING")
+
+
+async def _override_redaction(
+    claim_id: UUID,
+    body: RedactionOverrideRequest,
+    request: Request,
+    actor: Annotated[Actor, Depends(require_role(Role.ADJUSTER, Role.ADMIN))],
+) -> StatusResponse:
+    """Replace redacted text that needs correcting. Submit the claim again afterwards."""
+    corrections = {a.attachment_id: a.extracted_text_redacted for a in body.attachments}
+    if len(corrections) != len(body.attachments):
+        raise HTTPException(422, "Each attachment may be corrected only once")
+    _refuse_pii("redacted_narrative", body.redacted_narrative)
+    for text in corrections.values():
+        _refuse_pii("extracted_text_redacted", text)
+    outcome = await db.override_redaction(
+        request.app.state.pool,
+        claim_id,
+        narrative=body.redacted_narrative,
+        attachments=corrections,
+        actor=actor,
+        request_id=request.state.request_id,
+    )
+    if outcome == "not_found":
+        raise HTTPException(404, "Claim not found")
+    if outcome == "not_in_review":
+        raise HTTPException(409, "Claim is not in NEEDS_REDACTION_REVIEW")
+    if outcome == "unknown_attachment":
+        raise HTTPException(422, "An attachment does not belong to this claim")
+    await _enqueue(request.app.state.redis, claim_id)
+    return StatusResponse(claim_id=claim_id, status="QUEUED_FOR_PROCESSING")
+
+
+def _refuse_pii(field: str, text: str, *, names: bool = True) -> None:
+    """These texts are shown and audited, so refuse any that visibly contain personal data."""
+    if found := redactor.find_labelled(text, names=names):
+        raise HTTPException(422, f"{field} appears to contain personal data: {', '.join(found)}")
 
 
 async def _request_context(
@@ -292,12 +427,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         handler.setFormatter(logging.Formatter("%(message)s"))
         logger.addHandler(handler)
     logger.setLevel(config.log_level.upper())
+    # Parsed here so that a malformed setting stops the API from starting.
+    keys = config.auth_api_keys.get_secret_value() if config.auth_api_keys else ""
+    keyring = KeyRing.parse(keys)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pool = await db.create_pool(config.database_url)
         app.state.redis = RedisClient(config)
         app.state.settings = config
+        app.state.keyring = keyring
         app.state.storage = AttachmentStorage(config.storage_root)
         try:
             yield
@@ -305,31 +444,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await app.state.redis.close()
             await app.state.pool.close()
 
-    app = FastAPI(title="ClaimGuard AI", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="ClaimGuard AI", version="0.4.0", lifespan=lifespan)
     app.middleware("http")(_request_context)
     app.add_exception_handler(RequestValidationError, _validation_error)
     for error in (RedisError, asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError):
         app.add_exception_handler(error, _dependency_unavailable)
 
     app.get("/health", response_model=HealthResponse)(_health)
+    limited = Depends(enforce_rate_limit)
+    intake = [limited, Depends(allow_intake)]
     app.post(
-        "/claims",
-        status_code=202,
-        response_model=ClaimAcceptedResponse,
-        dependencies=[Depends(enforce_rate_limit)],
+        "/claims", status_code=202, response_model=ClaimAcceptedResponse, dependencies=intake
     )(_create_claim)
     app.post(
         "/claims/{claim_id}/attachments",
         status_code=202,
         response_model=AttachmentResponse,
-        dependencies=[Depends(enforce_rate_limit)],
+        dependencies=intake,
         openapi_extra=_UPLOAD_OPENAPI,
     )(_upload_attachment)
     app.post(
         "/claims/{claim_id}/submit",
         status_code=202,
         response_model=SubmitResponse,
-        dependencies=[Depends(enforce_rate_limit)],
+        dependencies=[limited],
     )(_submit_claim)
-    app.get("/claims/{claim_id}", response_model=ClaimDetailResponse)(_get_claim)
+    app.get(
+        "/claims/{claim_id}",
+        response_model=ClaimDetailResponse,
+        dependencies=[Depends(allow_intake)],
+    )(_get_claim)
+
+    # Rate limited too, which slows down key guessing.
+    app.get(
+        "/review-queue",
+        response_model=list[ReviewQueueItem],
+        dependencies=[
+            limited,
+            Depends(require_role(Role.ADJUSTER, Role.SIU_REVIEWER, Role.ADMIN)),
+        ],
+    )(_review_queue)
+    app.post(
+        "/claims/{claim_id}/decision", response_model=DecisionResponse, dependencies=[limited]
+    )(_decide)
+    app.post(
+        "/claims/{claim_id}/redaction-override",
+        response_model=StatusResponse,
+        dependencies=[limited],
+    )(_override_redaction)
+    app.post(
+        "/claims/{claim_id}/reopen", response_model=StatusResponse, dependencies=[limited]
+    )(_reopen)
     return app

@@ -135,3 +135,12 @@ claimguard-ai/
 - **Before each stage:** Obtain the detailed stage prompt/spec from the research agent, then pass it to Claude Code scoped strictly to that stage's files.
 - **During each stage:** Claude Code implements the files, runs `pytest` for that stage, and fixes any local environment or test issues until green.
 - **After each stage:** Inspect `git diff` and bring any edge cases, schema tweaks, or tricky failures back to the research agent for review before advancing to the next stage.
+
+---
+
+## 7. Decisions Made During Implementation
+- **Human approval (Stage 4):** Every risk band, including `LOW`, stops at `PENDING_HUMAN_APPROVAL`. This replaces the `MEDIUM`/`HIGH`-only queue in Section 5 and the planned `siu_reviews` table; decisions are stored in `human_decisions`. Nothing is paid, approved or closed automatically.
+- **Who may decide:** `adjuster` decides `LOW` and `MEDIUM` claims. `HIGH` claims, escalation to SIU and escalated claims need `siu_reviewer` or `admin`. Only `admin` can reopen a decided claim.
+- **Order of checks:** Fraud triage runs before Gemini and its result is never part of the prompt, so recorded demo answers stay valid.
+- **Accepted risk, undeclared names:** Automated redaction misses about 8% of capitalised names that have no label and were not declared (measured by `tests/test_stage2_name_recall.py`), mostly witnesses whose names are ordinary words. The residual scan uses the same detector and does not catch them, so with live Gemini such a name can leave the system. There is deliberately no mandatory human review before Gemini. The declared `claimant_name` is always removed, and is cleared from `claims` once vaulted.
+- **Free demos:** `GEMINI_PROVIDER=replay` must keep working offline. Changing the prompt, policies, redaction or model means recording again with `scripts/record_demo.py`.

@@ -2,7 +2,10 @@
 
 Usage: docker compose run --rm tests python scripts/seed_demo.py [--rerun] [--live]
 
-Safe to repeat: existing demo claims are shown, not duplicated. --rerun decides them again.
+Safe to repeat: existing demo claims are shown, not duplicated. --rerun assesses them again,
+except those that a person has already decided. Every claim ends up waiting for human approval.
+The expected risk levels assume that no other claim uses the demo bills: a bill used twice is
+flagged as a duplicate. For a clean start, run: docker compose down -v
 --live is required with GEMINI_PROVIDER=gemini, because every claim is then a billable call.
 """
 
@@ -54,6 +57,8 @@ def load(client: httpx.Client, item: dict[str, Any], rerun: bool) -> dict[str, A
     while time.monotonic() < deadline:
         claim: dict[str, Any] = call(client, "GET", url).json()
         if claim["status"] not in ("PENDING", "QUEUED_FOR_PROCESSING", "SUBMITTED"):
+            if claim["latest_assessment"] is None and not rerun:
+                return load(client, item, rerun=True)  # Decided before Stage 4 added triage.
             return claim
         time.sleep(0.5)
     sys.exit(f"{item['id']} not decided in {WAIT_SECONDS} s; see: docker compose logs worker")
@@ -71,18 +76,27 @@ def main() -> None:
         for number, item in enumerate(demo, start=1):
             claim = load(client, item, "--rerun" in sys.argv)
             run = claim["latest_run"] or {}
-            reason = claim["audit_events"][-1]["details"].get("reason")
-            expected = item["expect"]["status"], item["expect"].get("verdict")
-            matches = expected[0] == claim["status"] and expected[1] in (None, run.get("verdict"))
+            outcome = claim["adjudication"] or {}
+            triage = claim["latest_assessment"] or {}
+            expect = item["expect"]
+            matches = (
+                expect["status"] == outcome.get("outcome")
+                and expect.get("verdict") in (None, run.get("verdict"))
+                and expect["risk"] == claim["risk_band"]
+            )
             surprises += not matches
             print(f"\n{number:>2}. {item['title']}")
             print(f"    Claim:    {claim['claim_id']}")
-            print(f"    Result:   {claim['status']}" + (f" ({reason})" if reason else ""))
+            rules = ", ".join(hit["rule"] for hit in triage.get("triggered_rules", []))
+            print(f"    Risk:     {claim['risk_band']}" + (f" ({rules})" if rules else ""))
+            reason = f" ({outcome['reason']})" if outcome.get("reason") else ""
+            print(f"    AI check: {outcome.get('outcome')}{reason}")
             if run:
                 print(f"    Verdict:  {run['verdict']}  {', '.join(run['cited_clause_ids'])}")
                 print(f"    Model:    {run['model_name']}")
+            print(f"    Status:   {claim['status']}")
             if not matches:
-                print(f"    UNEXPECTED: the demo expects {expected}")
+                print(f"    UNEXPECTED: the demo expects {expect}")
     print(f"\n{len(demo) - surprises} of {len(demo)} claims gave the expected result.")
     sys.exit(1 if surprises else 0)
 

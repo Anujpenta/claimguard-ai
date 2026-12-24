@@ -4,10 +4,10 @@ import hashlib
 import json
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 # PostgreSQL text and jsonb cannot store NUL characters.
 _NO_NUL = r"^[^\x00]*$"
@@ -19,6 +19,12 @@ LongText = Annotated[
 ]
 AttachmentRef = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024, pattern=_NO_NUL)
+]
+CorrectedText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60_000, pattern=_NO_NUL)
+]
+Rationale = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2_000, pattern=_NO_NUL)
 ]
 ClaimType = Literal["HEALTH", "AUTO", "LIFE", "GENERAL"]
 
@@ -95,6 +101,99 @@ class AdjudicationRunResponse(BaseModel):
     created_at: datetime
 
 
+class AdjudicationOutcome(BaseModel):
+    """How the latest automatic assessment ended, e.g. ADJUDICATED or NEEDS_HUMAN_REVIEW."""
+
+    outcome: str
+    reason: str | None
+
+
+class AssessmentResponse(BaseModel):
+    assessment_id: UUID
+    # The Gemini run for the same submission, if there was one.
+    run_id: UUID | None
+    risk_band: Literal["LOW", "MEDIUM", "HIGH"]
+    risk_score: int
+    priority: str
+    # Reflects fraud risk only. A low-risk claim may still not be covered: see latest_run.
+    recommended_action: str
+    triggered_rules: list[dict[str, Any]]
+    mcp_tool_calls: list[dict[str, Any]]
+    created_at: datetime
+
+
+class HumanDecisionResponse(BaseModel):
+    decision_id: UUID
+    assessment_id: UUID | None
+    actor_id: str
+    actor_role: str
+    decision: str
+    approved_amount: Decimal | None
+    rationale: str
+    created_at: datetime
+
+
+class ReviewQueueItem(BaseModel):
+    claim_id: UUID
+    status: str
+    queue_priority: str | None
+    risk_band: str | None
+    risk_score: int | None
+    recommended_action: str | None
+    # Gemini's view on cover. Read it together with recommended_action.
+    verdict: str | None
+    policy_id: str
+    claim_type: ClaimType
+    claimed_amount: Decimal
+    incident_date: date
+    created_at: datetime
+
+
+class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["APPROVED", "REJECTED", "ESCALATED_TO_SIU"]
+    # Only with APPROVED. None means the amount was not stated.
+    approved_amount: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
+    # Shown to everyone who can read the claim, so it must not contain personal data.
+    rationale: Rationale
+
+    @model_validator(mode="after")
+    def _amount_only_when_approved(self) -> Self:
+        if self.approved_amount is not None and self.decision != "APPROVED":
+            raise ValueError("approved_amount is only allowed with APPROVED")
+        return self
+
+
+class StatusResponse(BaseModel):
+    claim_id: UUID
+    status: str
+
+
+class DecisionResponse(StatusResponse):
+    decision_id: UUID
+
+
+class ReopenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rationale: Rationale
+
+
+class AttachmentCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attachment_id: UUID
+    extracted_text_redacted: CorrectedText
+
+
+class RedactionOverrideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    redacted_narrative: LongText
+    attachments: list[AttachmentCorrection] = Field(default_factory=list, max_length=50)
+
+
 class ClaimDetailResponse(BaseModel):
     claim_id: UUID
     policy_id: str
@@ -108,7 +207,13 @@ class ClaimDetailResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     submitted_at: datetime | None
+    # None until triage has run.
+    risk_band: str | None
+    queue_priority: str | None
+    adjudication: AdjudicationOutcome | None
     latest_run: AdjudicationRunResponse | None
+    latest_assessment: AssessmentResponse | None
+    human_decisions: list[HumanDecisionResponse]
     attachments: list[AttachmentResponse]
     audit_events: list[AuditEvent]
 
