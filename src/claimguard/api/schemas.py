@@ -194,6 +194,98 @@ class RedactionOverrideRequest(BaseModel):
     attachments: list[AttachmentCorrection] = Field(default_factory=list, max_length=50)
 
 
+class PacketAttachment(AttachmentResponse):
+    extracted_text_redacted: str | None
+
+
+class PacketEvidence(BaseModel):
+    redacted_narrative: str | None
+    redaction_summary: dict[str, Any]
+    attachments: list[PacketAttachment]
+
+
+class PacketAdjudication(BaseModel):
+    """The AI view on cover: a recommendation, never a decision."""
+
+    # How the automatic check ended, and why if it ended early.
+    outcome: str | None
+    reason: str | None
+    # The fields below are None if no answer was produced.
+    verdict: str | None = None
+    confidence: float | None = None
+    reasoning: str | None = None
+    model_name: str | None = None
+    prompt_version: str | None = None
+    latency_ms: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    estimated_cost_usd: Decimal | None = None
+    # REPLAY: a recorded Gemini answer. NOT_CALLED: refused before asking a model.
+    provider_mode: Literal["REPLAY", "LIVE", "FAKE", "NOT_CALLED"] | None = None
+
+
+class RetrievedClause(BaseModel):
+    clause_id: str
+    section_title: str
+    content: str
+    rrf_score: float
+    similarity: float
+    cited: bool
+
+
+class PolicyPanel(BaseModel):
+    adjudication: PacketAdjudication
+    retrieved_clauses: list[RetrievedClause]
+
+
+class ReviewPanel(BaseModel):
+    latest_assessment: AssessmentResponse | None
+    human_decisions: list[HumanDecisionResponse]
+    audit_events: list[AuditEvent]
+
+
+class ClaimPacketResponse(BaseModel):
+    """Everything a reviewer needs to decide. It never holds raw personal data."""
+
+    claim_id: UUID
+    status: str
+    policy_id: str
+    claim_type: ClaimType
+    incident_date: date
+    claimed_amount: Decimal
+    risk_band: str | None
+    queue_priority: str | None
+    created_at: datetime
+    submitted_at: datetime | None
+    evidence: PacketEvidence
+    policy: PolicyPanel
+    review: ReviewPanel
+
+
+class TraceStep(BaseModel):
+    sequence: int
+    phase: Literal["intake", "redaction", "triage", "mcp", "adjudication", "human_decision"]
+    event_type: str
+    # MCP calls are recorded inside their triage event, so they share its ID and time.
+    event_id: int
+    request_id: str
+    details: dict[str, Any]
+    created_at: datetime
+
+
+class ClaimTrace(BaseModel):
+    claim_id: UUID
+    request_ids: list[str]
+    steps: list[TraceStep]
+
+
+class ReplayResponse(BaseModel):
+    request_id: str
+    # The full trace of every claim the request touched: intake, submit and review each have
+    # their own request ID, so one ID alone would show only part of the story.
+    claims: list[ClaimTrace]
+
+
 class ClaimDetailResponse(BaseModel):
     claim_id: UUID
     policy_id: str
@@ -207,6 +299,9 @@ class ClaimDetailResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     submitted_at: datetime | None
+    # Fraud flags, decisions and the audit trail are for reviewer roles only. Other callers get
+    # None or an empty list, so that a claimant cannot learn what was flagged.
+    restricted: bool = False
     # None until triage has run.
     risk_band: str | None
     queue_priority: str | None

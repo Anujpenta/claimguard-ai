@@ -299,6 +299,17 @@ class AdjudicationService:
         raw["rationale"] = redactor.scrub(
             answer.rationale[:2000], known, self._tokeniser(claim_id), claimant_name
         )
+        # A copy of the clauses as they were read: re-indexing a policy replaces its chunks.
+        raw["retrieved"] = [
+            {
+                "clause_id": chunk.clause_id,
+                "section_title": chunk.section_title,
+                "content": chunk.content,
+                "rrf_score": round(chunk.score, 5),
+                "similarity": round(chunk.similarity, 3),
+            }
+            for chunk in evidence
+        ]
         run = db.AdjudicationRun(
             run_id=uuid4(),
             policy_id=policy["policy_id"],

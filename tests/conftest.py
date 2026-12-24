@@ -15,6 +15,7 @@ from uuid import uuid4
 import asyncpg
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from claimguard.api.main import create_app
 from claimguard.config import Settings
@@ -22,6 +23,7 @@ from claimguard.redis_client import RedisClient
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DB = "claimguard_test"
+ADMIN_KEY = "test-admin-key-0001"
 
 
 @dataclass
@@ -59,8 +61,15 @@ def base_settings() -> Settings:
             await conn.close()
 
     asyncio.run(recreate())
-    # Always the fake provider, even if .env enables live calls.
-    return settings.model_copy(update={"database_url": test_url, "gemini_provider": "fake"})
+    # Always the fake provider and no demo mode, whatever .env says.
+    return settings.model_copy(
+        update={
+            "database_url": test_url,
+            "gemini_provider": "fake",
+            "auto_seed_demo": False,
+            "demo_ui_role_switcher": False,
+        }
+    )
 
 
 @pytest.fixture
@@ -71,12 +80,20 @@ def make_stack(base_settings: Settings) -> StackFactory:
     async def build(**overrides: object) -> AsyncIterator[Stack]:
         prefix = f"claimguard-test:{uuid4()}"
         settings = base_settings.model_copy(update={"redis_key_prefix": prefix, **overrides})
+        # Without keys of its own, a test reads claims as an admin: other callers do not see the
+        # audit trail. Tests about roles pass auth_api_keys and send their own headers.
+        headers = {}
+        if "auth_api_keys" not in overrides:
+            settings.auth_api_keys = SecretStr(f"test-admin:admin:{ADMIN_KEY}")
+            headers = {"X-API-Key": ADMIN_KEY}
         app = create_app(settings)
         async with app.router.lifespan_context(app):
             redis: RedisClient = app.state.redis
             transport = httpx.ASGITransport(app=app)
             try:
-                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://test", headers=headers
+                ) as client:
                     yield Stack(client, app.state.pool, redis)
             finally:
                 async for key in redis.redis.scan_iter(f"{prefix}:*"):

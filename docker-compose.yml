@@ -66,6 +66,7 @@ services:
       <<: *app-env
       AUTH_API_KEYS: ${AUTH_API_KEYS:-}
       AUTH_ANONYMOUS_INTAKE: ${AUTH_ANONYMOUS_INTAKE:-true}
+      DEMO_UI_ROLE_SWITCHER: ${DEMO_UI_ROLE_SWITCHER:-false}
     ports:
       - "127.0.0.1:${API_PORT:-8010}:8000"
     healthcheck:
@@ -85,8 +86,9 @@ services:
       <<: *app-env
       # Only the worker can encrypt or decrypt vault entries; the API never gets the key.
       PII_VAULT_PEPPER: ${PII_VAULT_PEPPER:?add PII_VAULT_PEPPER to .env (see .env.example)}
+      AUTO_SEED_DEMO: ${AUTO_SEED_DEMO:-false}
       # The API never gets the Gemini key either.
-      GEMINI_PROVIDER: ${GEMINI_PROVIDER:-fake}
+      GEMINI_PROVIDER: ${GEMINI_PROVIDER:-replay}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
@@ -111,7 +113,7 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379/0
       RUN_LIVE_GEMINI: ${RUN_LIVE_GEMINI:-}
-      GEMINI_PROVIDER: ${GEMINI_PROVIDER:-fake}
+      GEMINI_PROVIDER: ${GEMINI_PROVIDER:-replay}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}

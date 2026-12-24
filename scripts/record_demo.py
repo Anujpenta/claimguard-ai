@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import asyncpg
 import httpx
+from pydantic import SecretStr
 
 from claimguard.api.main import create_app
 from claimguard.config import Settings
@@ -32,6 +33,7 @@ from claimguard.workers.intake_worker import RedactionPipeline, process_one
 
 ROOT = Path(__file__).resolve().parents[1]
 DATABASE = "claimguard_recording"
+RECORDER_KEY = "recorder-only-key-0001"
 
 
 class NoModel:
@@ -86,6 +88,7 @@ async def run_claims(settings: Settings, embedder: ReplayEmbedder, model: Replay
                 "storage_root": Path(storage),
                 "rate_limit_capacity": 1000,
                 "log_level": "ERROR",
+                "auth_api_keys": SecretStr(f"recorder:admin:{RECORDER_KEY}"),
             }
         )
         conn = await asyncpg.connect(url)
@@ -103,7 +106,9 @@ async def run_claims(settings: Settings, embedder: ReplayEmbedder, model: Replay
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://recording"
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://recording",
+                headers={"X-API-Key": RECORDER_KEY},
             ) as client,
         ):
             for item in demo:

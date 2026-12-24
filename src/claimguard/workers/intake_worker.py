@@ -252,6 +252,19 @@ async def requeue_stale(pool: asyncpg.Pool, redis: RedisClient, older_than_secon
     return len(stale)
 
 
+async def _seed_demo() -> None:
+    """Load the demo in a child process, so that this worker is free to process the claims."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "scripts/seed_demo.py",
+        "--if-empty",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    code = await process.wait()
+    _log(logging.INFO if code == 0 else logging.ERROR, "demo_seed_finished", exit_code=code)
+
+
 async def run(settings: Settings) -> None:
     vault = build_vault(settings)
     pipeline = RedactionPipeline(vault, AttachmentStorage(settings.storage_root))
@@ -271,6 +284,8 @@ async def run(settings: Settings) -> None:
         provider=settings.gemini_provider,
         adjudication_ready=adjudication.ready,
     )
+    # Kept in a variable because the event loop holds only weak references to tasks.
+    seeding = asyncio.create_task(_seed_demo()) if settings.auto_seed_demo else None
     try:
         while not stop.is_set():
             try:
@@ -283,6 +298,8 @@ async def run(settings: Settings) -> None:
                 _log(logging.ERROR, "worker_error", error=type(exc).__name__)
                 await asyncio.sleep(2)
     finally:
+        if seeding:
+            seeding.cancel()
         await redis.close()
         await pool.close()
         _log(logging.INFO, "worker_stopped")

@@ -33,6 +33,9 @@ CMD ["pytest", "-v", "-p", "no:cacheprovider"]
 FROM base AS runtime
 COPY src ./src
 RUN pip install --no-deps .
+# Policies, synthetic bills and recorded answers, so that the demo can load itself.
+COPY fixtures ./fixtures
+COPY scripts ./scripts
 USER claimguard
 EXPOSE 8000
 CMD ["uvicorn", "--factory", "claimguard.api.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

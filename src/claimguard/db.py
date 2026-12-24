@@ -183,6 +183,57 @@ async def get_claim(pool: asyncpg.Pool, claim_id: UUID) -> ClaimView | None:
         )
 
 
+async def get_packet(
+    pool: asyncpg.Pool, claim_id: UUID
+) -> tuple[ClaimView, dict[UUID, str | None], asyncpg.Record | None] | None:
+    """Return the claim, its redacted bill texts and the AI run behind its latest assessment.
+
+    That run can differ from latest_run, which stays at the last completed one if a rerun ended
+    without an answer.
+    """
+    view = await get_claim(pool, claim_id)
+    if view is None:
+        return None
+    texts = await pool.fetch(
+        "SELECT attachment_id, extracted_text_redacted FROM claim_attachments WHERE claim_id = $1",
+        claim_id,
+    )
+    run_id = view.latest_assessment["run_id"] if view.latest_assessment else None
+    run = await pool.fetchrow(
+        """
+        SELECT run_id, verdict, confidence, cited_clause_ids, evidence_sufficient, model_name,
+               prompt_version, latency_ms, input_tokens, output_tokens, estimated_cost_usd,
+               raw_response_redacted, created_at
+        FROM adjudication_runs WHERE run_id = $1
+        """,
+        run_id,
+    )
+    return view, {row["attachment_id"]: row["extracted_text_redacted"] for row in texts}, run
+
+
+async def get_audit_trail(pool: asyncpg.Pool, claim_id: UUID) -> list[dict[str, Any]]:
+    rows = await pool.fetch(
+        """
+        SELECT event_id, request_id, stage, event_type, details, created_at
+        FROM audit_events WHERE claim_id = $1 ORDER BY event_id
+        """,
+        claim_id,
+    )
+    return [dict(row) for row in rows]
+
+
+async def find_claims_by_request(pool: asyncpg.Pool, request_id: str, limit: int) -> list[UUID]:
+    rows = await pool.fetch(
+        """
+        SELECT claim_id FROM audit_events WHERE request_id = $1
+        GROUP BY claim_id ORDER BY min(event_id) LIMIT $2
+        """,
+        request_id,
+        limit,
+    )
+    return [row["claim_id"] for row in rows]
+
+
 async def claim_exists(pool: asyncpg.Pool, claim_id: UUID) -> bool:
     return bool(
         await pool.fetchval("SELECT EXISTS (SELECT 1 FROM claims WHERE claim_id = $1)", claim_id)

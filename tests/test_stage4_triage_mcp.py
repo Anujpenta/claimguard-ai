@@ -89,6 +89,11 @@ class ReviewEnv(Env):
                 timeout_seconds=1,
             )
 
+    async def get(self, claim_id: str) -> dict[str, Any]:
+        # Fraud results and the audit trail are visible to reviewers only.
+        url = f"/claims/{claim_id}"
+        return dict((await self.stack.client.get(url, headers=auth(Role.ADJUSTER))).json())
+
     async def assess(
         self, narrative: str = FRACTURE, bills: tuple[bytes, ...] = (), **fields: Any
     ) -> dict[str, Any]:
@@ -215,7 +220,7 @@ def test_rules_and_bands(changes: Any, expected: list[str], score: int, band: st
     assert [hit.rule for hit in result.hits] == expected
     assert (result.score, result.band) == (score, band)
     assert (result.priority, result.recommended_action) == {
-        "LOW": ("NORMAL", "APPROVE"),
+        "LOW": ("NORMAL", "NO_FRAUD_FLAGS"),
         "MEDIUM": ("ELEVATED", "REVIEW"),
         "HIGH": ("URGENT", "ESCALATE_SIU"),
     }[band]
@@ -850,6 +855,8 @@ async def test_migration_004_matches_fresh_schema_and_keeps_claims(base_settings
         migration = (ROOT / "infra/migrations/004_stage4_triage_rbac.sql").read_text("utf-8")
         await conn.execute(migration)
         await conn.execute(migration)
+        stage5 = ROOT / "infra/migrations/005_stage5_no_fraud_flags.sql"
+        await conn.execute(stage5.read_text("utf-8"))
         assert await _describe_schema(conn) == fresh
         assert await conn.fetchval("SELECT status FROM claims") == "ADJUDICATED"
         for table in ("audit_events", "human_decisions"):

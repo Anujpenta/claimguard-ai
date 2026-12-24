@@ -690,8 +690,8 @@ async def test_migration_003_matches_fresh_schema_and_keeps_claims(base_settings
             migration = (ROOT / "infra/migrations/003_stage3_rag.sql").read_text("utf-8")
             await conn.execute(migration)
             await conn.execute(migration)
-            stage4 = ROOT / "infra/migrations/004_stage4_triage_rbac.sql"
-            await conn.execute(stage4.read_text("utf-8"))
+            for later in ("004_stage4_triage_rbac.sql", "005_stage5_no_fraud_flags.sql"):
+                await conn.execute((ROOT / "infra/migrations" / later).read_text("utf-8"))
             assert await _describe_schema(conn) == fresh
             assert await conn.fetchval("SELECT narrative FROM claims") == "kept"
             with pytest.raises(asyncpg.RaiseError, match="append-only"):

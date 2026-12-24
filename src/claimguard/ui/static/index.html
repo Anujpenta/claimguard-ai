@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClaimGuard Workbench</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a class="skip" href="#workspace">Skip to claim</a>
+  <header class="topbar">
+    <button id="queue-toggle" class="icon-button" type="button" aria-expanded="false" aria-controls="queue">Queue</button>
+    <div class="brand"><img src="/static/icon.svg" alt="" width="24" height="24"><strong>ClaimGuard</strong><span>Reviewer workbench</span></div>
+    <div class="session">
+      <div id="role-switcher" class="segmented" role="group" aria-label="Demo role" hidden></div>
+      <form id="key-form" class="key-form" autocomplete="off">
+        <label for="key-input" class="visually-hidden">API key</label>
+        <input id="key-input" type="password" placeholder="Paste an API key" spellcheck="false">
+        <button type="submit" class="button small on-dark">Use key</button>
+      </form>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="queue" class="queue" aria-label="Review queue">
+      <div class="queue-head">
+        <h2>Review queue</h2>
+        <button id="new-claim" class="button primary small" type="button">+ New demo claim</button>
+      </div>
+      <div id="filters" class="filters" role="group" aria-label="Filter by status"></div>
+      <ul id="queue-list" class="queue-list"></ul>
+    </aside>
+    <main id="workspace" class="workspace" tabindex="-1">
+      <div id="banner" role="status" aria-live="polite"></div>
+      <div id="claim"></div>
+    </main>
+  </div>
+
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <noscript>The workbench needs JavaScript. The API is documented in README.md.</noscript>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

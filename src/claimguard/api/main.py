@@ -28,26 +28,38 @@ from claimguard.api.schemas import (
     ClaimAcceptedResponse,
     ClaimCreate,
     ClaimDetailResponse,
+    ClaimPacketResponse,
+    ClaimTrace,
     DecisionRequest,
     DecisionResponse,
     HealthResponse,
     HumanDecisionResponse,
+    PacketAdjudication,
+    PacketAttachment,
+    PacketEvidence,
+    PolicyPanel,
     RedactionOverrideRequest,
     ReopenRequest,
+    ReplayResponse,
+    RetrievedClause,
+    ReviewPanel,
     ReviewQueueItem,
     StatusResponse,
     SubmitResponse,
 )
+from claimguard.audit.trace import build_trace, provider_mode
 from claimguard.auth import Actor, KeyRing, Role, allow_intake, require_role
 from claimguard.config import Settings
 from claimguard.ingestion import redactor
 from claimguard.redis_client import RedisClient
 from claimguard.storage import AttachmentStorage, UnsupportedFileType
+from claimguard.ui.routes import mount_workbench
 
 logger = logging.getLogger("claimguard.api")
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _IN_FLIGHT_POLLS = 20
+_MAX_REPLAY_CLAIMS = 20
 _IN_FLIGHT_POLL_SECONDS = 0.1
 # Room for multipart boundaries and headers around the file itself.
 _MULTIPART_OVERHEAD_BYTES = 16 * 1024
@@ -250,14 +262,25 @@ def _too_large(max_bytes: int) -> HTTPException:
     return HTTPException(413, f"File exceeds the {max_bytes} byte limit")
 
 
-async def _get_claim(claim_id: UUID, request: Request) -> ClaimDetailResponse:
+async def _get_claim(
+    claim_id: UUID, request: Request, actor: Annotated[Actor, Depends(allow_intake)]
+) -> ClaimDetailResponse:
     found = await db.get_claim(request.app.state.pool, claim_id)
     if found is None:
         raise HTTPException(404, "Claim not found")
-    outcome: dict[str, Any] = next(
-        (event["details"] for event in reversed(found.events) if event["stage"] == "adjudication"),
-        {},
-    )
+    if actor.role is Role.INTAKE:
+        basic: dict[str, Any] = dict(found.claim) | {"risk_band": None, "queue_priority": None}
+        return ClaimDetailResponse(
+            **basic,
+            restricted=True,
+            adjudication=None,
+            latest_run=None,
+            latest_assessment=None,
+            human_decisions=[],
+            attachments=[AttachmentResponse(**dict(row)) for row in found.attachments],
+            audit_events=[],
+        )
+    outcome = _outcome(found)
     return ClaimDetailResponse(
         **dict(found.claim),
         # A submit event is also in this stage, but has no outcome yet.
@@ -274,11 +297,96 @@ async def _get_claim(claim_id: UUID, request: Request) -> ClaimDetailResponse:
     )
 
 
+def _outcome(view: db.ClaimView) -> dict[str, Any]:
+    """Details of the latest adjudication event: its outcome, or a submit that is in progress."""
+    details: dict[str, Any] = next(
+        (event["details"] for event in reversed(view.events) if event["stage"] == "adjudication"),
+        {},
+    )
+    return details
+
+
+async def _get_packet(claim_id: UUID, request: Request) -> ClaimPacketResponse:
+    """The full review packet: redacted evidence, policy grounding, fraud triage and decisions."""
+    found = await db.get_packet(request.app.state.pool, claim_id)
+    if found is None:
+        raise HTTPException(404, "Claim not found")
+    view, texts, run = found
+    outcome = _outcome(view)
+    adjudication = PacketAdjudication(
+        outcome=outcome.get("status"), reason=outcome.get("reason")
+    )
+    clauses: list[RetrievedClause] = []
+    if run is not None:
+        raw = run["raw_response_redacted"]
+        cited = set(run["cited_clause_ids"])
+        adjudication = PacketAdjudication(
+            **adjudication.model_dump(include={"outcome", "reason"}),
+            **{k: run[k] for k in PacketAdjudication.model_fields if k in run},
+            reasoning=raw.get("rationale"),
+            provider_mode=provider_mode(run["model_name"]),
+        )
+        clauses = [
+            RetrievedClause(**clause, cited=clause["clause_id"] in cited)
+            for clause in raw.get("retrieved", [])
+        ]
+    claim = dict(view.claim)
+    return ClaimPacketResponse(
+        **{k: claim[k] for k in ClaimPacketResponse.model_fields if k in claim},
+        evidence=PacketEvidence(
+            redacted_narrative=claim["redacted_narrative"],
+            redaction_summary=claim["redaction_summary"],
+            attachments=[
+                PacketAttachment(**dict(row), extracted_text_redacted=texts[row["attachment_id"]])
+                for row in view.attachments
+            ],
+        ),
+        policy=PolicyPanel(adjudication=adjudication, retrieved_clauses=clauses),
+        review=ReviewPanel(
+            latest_assessment=AssessmentResponse(**dict(view.latest_assessment))
+            if view.latest_assessment
+            else None,
+            human_decisions=[HumanDecisionResponse(**dict(row)) for row in view.human_decisions],
+            audit_events=[AuditEvent(**dict(event)) for event in view.events],
+        ),
+    )
+
+
+async def _claim_audit(claim_id: UUID, request: Request) -> ClaimTrace:
+    """The ordered trace of one claim, from intake to the human decision."""
+    events = await db.get_audit_trail(request.app.state.pool, claim_id)
+    if not events:
+        raise HTTPException(404, "Claim not found")
+    return build_trace(claim_id, events)
+
+
+async def _replay_request(request_id: str, request: Request) -> ReplayResponse:
+    """Find the claims a request touched, and return their full traces."""
+    pool = request.app.state.pool
+    claims = await db.find_claims_by_request(pool, request_id, _MAX_REPLAY_CLAIMS)
+    if not claims:
+        raise HTTPException(404, "No audit events for this request ID")
+    return ReplayResponse(
+        request_id=request_id,
+        claims=[
+            build_trace(claim_id, await db.get_audit_trail(pool, claim_id)) for claim_id in claims
+        ],
+    )
+
+
 async def _review_queue(
     request: Request,
     status: Annotated[
-        list[Literal["PENDING_HUMAN_APPROVAL", "NEEDS_REDACTION_REVIEW", "ESCALATED_TO_SIU"]],
-        Query(description="Escalated claims are listed only when asked for."),
+        list[
+            Literal[
+                "PENDING_HUMAN_APPROVAL",
+                "NEEDS_REDACTION_REVIEW",
+                "ESCALATED_TO_SIU",
+                "APPROVED",
+                "REJECTED",
+            ]
+        ],
+        Query(description="Escalated and decided claims are listed only when asked for."),
     ] = ["PENDING_HUMAN_APPROVAL", "NEEDS_REDACTION_REVIEW"],  # noqa: B006
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[ReviewQueueItem]:
@@ -444,7 +552,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await app.state.redis.close()
             await app.state.pool.close()
 
-    app = FastAPI(title="ClaimGuard AI", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="ClaimGuard AI", version="1.0.0", lifespan=lifespan)
     app.middleware("http")(_request_context)
     app.add_exception_handler(RequestValidationError, _validation_error)
     for error in (RedisError, asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError):
@@ -469,20 +577,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=SubmitResponse,
         dependencies=[limited],
     )(_submit_claim)
+    app.get("/claims/{claim_id}", response_model=ClaimDetailResponse)(_get_claim)
+
+    reviewer = Depends(require_role(Role.ADJUSTER, Role.SIU_REVIEWER, Role.ADMIN))
     app.get(
-        "/claims/{claim_id}",
-        response_model=ClaimDetailResponse,
-        dependencies=[Depends(allow_intake)],
-    )(_get_claim)
+        "/claims/{claim_id}/packet", response_model=ClaimPacketResponse, dependencies=[reviewer]
+    )(_get_packet)
+    app.get("/claims/{claim_id}/audit", response_model=ClaimTrace, dependencies=[reviewer])(
+        _claim_audit
+    )
+    app.get(
+        "/audit/replay/{request_id}", response_model=ReplayResponse, dependencies=[reviewer]
+    )(_replay_request)
 
     # Rate limited too, which slows down key guessing.
     app.get(
         "/review-queue",
         response_model=list[ReviewQueueItem],
-        dependencies=[
-            limited,
-            Depends(require_role(Role.ADJUSTER, Role.SIU_REVIEWER, Role.ADMIN)),
-        ],
+        dependencies=[limited, reviewer],
     )(_review_queue)
     app.post(
         "/claims/{claim_id}/decision", response_model=DecisionResponse, dependencies=[limited]
@@ -495,4 +607,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.post(
         "/claims/{claim_id}/reopen", response_model=StatusResponse, dependencies=[limited]
     )(_reopen)
+    mount_workbench(app, config)
     return app

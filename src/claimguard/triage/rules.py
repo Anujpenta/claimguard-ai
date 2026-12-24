@@ -10,7 +10,7 @@ from typing import Any, Literal
 Band = Literal["LOW", "MEDIUM", "HIGH"]
 
 _PRIORITY = {"LOW": "NORMAL", "MEDIUM": "ELEVATED", "HIGH": "URGENT"}
-_ACTION = {"LOW": "APPROVE", "MEDIUM": "REVIEW", "HIGH": "ESCALATE_SIU"}
+_ACTION = {"LOW": "NO_FRAUD_FLAGS", "MEDIUM": "REVIEW", "HIGH": "ESCALATE_SIU"}
 # Just below round approval limits.
 _THRESHOLD_RANGES = (
     (Decimal("47500"), Decimal("49999.99")),

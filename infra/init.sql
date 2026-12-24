@@ -136,7 +136,8 @@ ALTER TABLE claims ADD COLUMN IF NOT EXISTS latest_run_id UUID REFERENCES adjudi
 -- RAW name, held only until the worker moves it to pii_vault: the API has no vault key.
 ALTER TABLE claims ADD COLUMN IF NOT EXISTS claimant_name TEXT;
 
--- Keep the statements below in step with infra/migrations/004_stage4_triage_rbac.sql.
+-- Keep the statements below in step with infra/migrations/004_stage4_triage_rbac.sql
+-- and 005_stage5_no_fraud_flags.sql.
 CREATE TABLE IF NOT EXISTS triage_assessments (
     assessment_id      UUID PRIMARY KEY,
     claim_id           UUID NOT NULL REFERENCES claims(claim_id),
@@ -147,7 +148,7 @@ CREATE TABLE IF NOT EXISTS triage_assessments (
     priority           TEXT NOT NULL CHECK (priority IN ('NORMAL', 'ELEVATED', 'URGENT')),
     -- Reflects fraud risk only, not whether the policy covers the claim.
     recommended_action TEXT NOT NULL
-        CHECK (recommended_action IN ('APPROVE', 'REVIEW', 'ESCALATE_SIU')),
+        CHECK (recommended_action IN ('NO_FRAUD_FLAGS', 'REVIEW', 'ESCALATE_SIU')),
     triggered_rules    JSONB NOT NULL,
     mcp_tool_calls     JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()

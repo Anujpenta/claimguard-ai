@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     # Lets requests without a key act as "intake" on the intake endpoints. Turn off outside demos.
     auth_anonymous_intake: bool = True
 
+    # Demo conveniences, off unless enabled. The first loads the demo claims into an empty
+    # database; the second lets the UI fetch the public "dev-" keys and sample bills.
+    auto_seed_demo: bool = False
+    demo_ui_role_switcher: bool = False
+
     # "gemini" makes live, billable calls. "replay" returns recorded Gemini replies for the demo
     # claims, free and offline. "fake" is a simple offline stand-in, used by the tests.
     gemini_provider: Literal["fake", "replay", "gemini"] = "fake"

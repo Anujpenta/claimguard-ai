@@ -144,3 +144,6 @@ claimguard-ai/
 - **Order of checks:** Fraud triage runs before Gemini and its result is never part of the prompt, so recorded demo answers stay valid.
 - **Accepted risk, undeclared names:** Automated redaction misses about 8% of capitalised names that have no label and were not declared (measured by `tests/test_stage2_name_recall.py`), mostly witnesses whose names are ordinary words. The residual scan uses the same detector and does not catch them, so with live Gemini such a name can leave the system. There is deliberately no mandatory human review before Gemini. The declared `claimant_name` is always removed, and is cleared from `claims` once vaulted.
 - **Free demos:** `GEMINI_PROVIDER=replay` must keep working offline. Changing the prompt, policies, redaction or model means recording again with `scripts/record_demo.py`.
+- **Workbench (Stage 5):** A web page served by the API at `/`, with no framework, CDN or extra service. Reviewer data comes from `GET /claims/{claim_id}/packet`; callers without a reviewer role see only status and redacted text.
+- **Fraud advice wording:** `LOW` risk recommends `NO_FRAUD_FLAGS`, not `APPROVE`, because the rules say nothing about cover.
+- **Resetting the demo:** `scripts/reset_demo.py` is the only way to erase audit history. It is a command, works only in demo mode, and has no button in the workbench.
