@@ -300,6 +300,7 @@ async def test_irrelevant_claim_is_refused_without_calling_the_model(env: Env) -
     claim = await env.decide("My laptop keyboard stopped responding yesterday evening.")
     assert claim["status"] == "INSUFFICIENT_POLICY_EVIDENCE"
     assert last_event(claim)["details"]["gate"] == "no_relevant_clause"
+    assert claim["latest_run"]["model_name"] == "not called"
     assert env.model.payloads == []
 
 

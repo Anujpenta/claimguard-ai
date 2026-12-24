@@ -73,6 +73,10 @@ services:
   worker:
     <<: *app
     command: ["python", "-m", "claimguard.workers.intake_worker"]
+    volumes:
+      - attachments:/data/attachments
+      # Recorded replies for GEMINI_PROVIDER=replay.
+      - ./fixtures/recordings:/app/fixtures/recordings:ro
     environment:
       <<: *app-env
       # Only the worker can encrypt or decrypt vault entries; the API never gets the key.

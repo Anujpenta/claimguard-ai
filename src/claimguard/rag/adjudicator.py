@@ -30,6 +30,7 @@ from claimguard.rag.embeddings import (
     build_http,
     with_retries,
 )
+from claimguard.rag.recordings import Recordings, ReplayModel
 from claimguard.rag.retriever import PolicyNotIndexed, RetrievedChunk, retrieve
 from claimguard.vault import Vault
 
@@ -189,6 +190,8 @@ class AdjudicationService:
         model: ModelClient | None = None
         if settings.gemini_provider == "fake":
             model = FakeModel()
+        elif settings.gemini_provider == "replay":
+            model = ReplayModel(Recordings(settings.recordings_path), settings.gemini_model)
         elif http := build_http(settings):
             model = GeminiModel(http, settings.gemini_model, settings.gemini_thinking_level)
         return cls(vault, build_embedder(settings), model, settings)
@@ -294,7 +297,7 @@ class AdjudicationService:
             run_id=uuid4(),
             policy_id=policy["policy_id"],
             # The version that actually answered: Google can route a model name elsewhere.
-            model_name=usage.model_version or self._model.model_name,
+            model_name=usage.model_version or "not called",
             prompt_version=PROMPT_VERSION,
             verdict=answer.verdict if sufficient else INSUFFICIENT,
             confidence=answer.confidence,

@@ -26,8 +26,10 @@ class Settings(BaseSettings):
     # Needed by the worker only, so the API can start without it. Vault checks its length.
     pii_vault_pepper: SecretStr | None = None
 
-    # "fake" is deterministic and offline. It is for tests and demos, not real decisions.
-    gemini_provider: Literal["fake", "gemini"] = "fake"
+    # "gemini" makes live, billable calls. "replay" returns recorded Gemini replies for the demo
+    # claims, free and offline. "fake" is a simple offline stand-in, used by the tests.
+    gemini_provider: Literal["fake", "replay", "gemini"] = "fake"
+    recordings_path: Path = Path("fixtures/recordings/gemini.json")
     # Worker only. Without it, live adjudication is routed to a human.
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.5-flash-lite"

@@ -95,8 +95,10 @@ class Embedder(Protocol):
 
 
 class GeminiEmbedder:
-    # Provisional: must be calibrated against live embeddings before real use.
-    min_similarity = 0.55
+    # Set from the 9 demo claims with gemini-embedding-001: clauses that decide a claim scored
+    # 0.64-0.74, and the best clause of an unrelated policy 0.53-0.64. Needs a larger set, and new
+    # values for any other model, before real use.
+    min_similarity = 0.60
 
     def __init__(self, http: GeminiHttp, model: str) -> None:
         self._http = http
@@ -176,6 +178,12 @@ def build_embedder(settings: Settings) -> Embedder | None:
     """Return the configured embedder, or None if live mode has no API key."""
     if settings.gemini_provider == "fake":
         return FakeEmbedder()
+    if settings.gemini_provider == "replay":
+        from claimguard.rag.recordings import Recordings, ReplayEmbedder
+
+        return ReplayEmbedder(
+            Recordings(settings.recordings_path), settings.gemini_embedding_model
+        )
     http = build_http(settings)
     return GeminiEmbedder(http, settings.gemini_embedding_model) if http else None
 
