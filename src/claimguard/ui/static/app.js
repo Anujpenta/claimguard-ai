@@ -7,10 +7,16 @@ const state = {
   config: { demo: false, roles: [], presets: [] },
   key: null, role: null, filter: "ALL", queue: [], queueError: null,
   claimId: null, packet: null, basic: null, claimError: null, tab: 0, timer: null,
-  drafts: { rationale: "", amount: "" },
+  drafts: { rationale: "", amount: "" }, tryAnyway: false,
 };
 
 const ROLES = { intake: "Intake", adjuster: "Adjuster", siu_reviewer: "SIU reviewer", admin: "Admin" };
+const ROLE_NOTES = {
+  adjuster: ["You are an adjuster.", "You can approve or reject low- and medium-risk claims."],
+  siu_reviewer: ["You are an SIU reviewer (fraud investigator).", "You can decide any claim, including high-risk ones, and escalate claims to SIU."],
+  admin: ["You are an admin.", "You can do everything, including reopening claims that are already decided."],
+  intake: ["You are intake (front desk).", "You can send in claims, but the review queue and fraud details are hidden from you."],
+};
 const ROLE_ORDER = ["adjuster", "siu_reviewer", "admin", "intake"];
 const STATUSES = {
   PENDING: ["Received", "neutral"], QUEUED_FOR_PROCESSING: ["Ready to submit", "neutral"],
@@ -155,10 +161,23 @@ function renderSession() {
   switcher.replaceChildren(...roles.map((r) => h("button", {
     type: "button", "aria-pressed": String(state.key === r.key), onclick: () => signIn(r.key, r.role),
   }, ROLES[r.role])));
+  const note = $("role-note");
+  const [who, what] = ROLE_NOTES[state.role] || ["You are using your own API key.", "The API decides what it may do."];
+  note.hidden = !state.key;
+  note.replaceChildren(h("strong", null, who), ` ${what}`);
+}
+/* Mirrors the API's rules, to explain them up front. The API enforces them either way. */
+function mayDo(action, { risk_band: risk, status }) {
+  if (!state.role || state.role === "admin") return true;
+  if (action === "reopen") return false;
+  if (action === "override") return state.role === "adjuster";
+  if (state.role === "siu_reviewer") return true;
+  return state.role === "adjuster" && action !== "ESCALATED_TO_SIU" && risk !== "HIGH" && status !== "ESCALATED_TO_SIU";
 }
 async function signIn(key, role) {
   state.key = key;
   state.role = role;
+  state.tryAnyway = false;
   if (role) sessionStorage.setItem("role", role);
   renderSession();
   banner("");
@@ -206,7 +225,7 @@ function queueItem(claim) {
 /* ---------- Claim ---------- */
 
 async function openClaim(id) {
-  Object.assign(state, { claimId: id, packet: null, basic: null, claimError: null, tab: 0, drafts: { rationale: "", amount: "" } });
+  Object.assign(state, { claimId: id, packet: null, basic: null, claimError: null, tab: 0, drafts: { rationale: "", amount: "" }, tryAnyway: false });
   banner("");
   renderQueue();
   await loadClaim();
@@ -406,12 +425,18 @@ function actionBar(packet) {
   const submitButton = (label, rerun, primary) => h("button", { class: `button ${primary ? "primary" : "small"}`, type: "button",
     onclick: (e) => act(e.currentTarget, () => post(`submit${rerun ? "?rerun=true" : ""}`), "Submitted. The checks are running.") }, label);
 
+  // A button this role may not use is greyed out, with a way to show the API refusing it.
+  const guarded = (action, attrs, label) => h("button", { type: "button", ...attrs, disabled: !state.tryAnyway && !mayDo(action, packet) }, label);
+  const refusal = (actions, message) => !actions.every((a) => mayDo(a, packet)) && h("p", { class: "note warning" }, message, " ",
+    state.tryAnyway ? "The API will refuse it." : h("button", { class: "link", type: "button", onclick: () => { state.tryAnyway = true; renderClaim(); } }, "Try anyway"));
+
   if (inProgress(status)) return h("section", null, h("p", { class: "muted" }, "The checks are running. Actions appear when they finish."));
   if (status === "QUEUED_FOR_PROCESSING") return h("section", null, h("h3", null, "Next step"),
     h("p", null, "Submit the claim to run the fraud and policy checks."), h("div", null, submitButton("Submit for assessment", false, true)));
   if (status === "NEEDS_REDACTION_REVIEW") return h("section", null, h("h3", null, "Next step"),
     h("p", null, "The text may still contain personal data, so it was held back from the AI. Correct it, then submit the claim again."),
-    h("div", null, h("button", { class: "button primary", type: "button", onclick: () => openOverride(packet) }, "Redaction override")));
+    refusal(["override"], `${ROLES[state.role]}s cannot correct text. That needs an adjuster or admin.`),
+    h("div", null, guarded("override", { class: "button primary", onclick: () => openOverride(packet) }, "Redaction override")));
 
   const closed = status === "APPROVED" || status === "REJECTED";
   const siu = risk === "HIGH" || status === "ESCALATED_TO_SIU";
@@ -426,16 +451,18 @@ function actionBar(packet) {
   }), done));
 
   return h("section", null, h("h3", null, closed ? "This claim is decided" : "Decide this claim"),
-    h("p", { class: "note" }, closed ? "It is locked. Only an admin can reopen it, and earlier decisions stay on record."
-      : siu ? "Needs an SIU reviewer or admin. The API refuses other roles." : "An adjuster can approve or reject. Escalating needs an SIU reviewer or admin."),
+    closed && h("p", null, "It is locked, and earlier decisions stay on record."),
+    closed ? refusal(["reopen"], "Only an admin can reopen it.")
+      : siu ? refusal(["APPROVED"], `${risk === "HIGH" ? "This claim is high risk" : "This claim is with SIU"}, so it needs an SIU reviewer or admin.`)
+        : refusal(["ESCALATED_TO_SIU"], "You can approve or reject this claim. Escalating needs an SIU reviewer or admin."),
     h("div", { class: "field" }, h("label", { for: "rationale" }, "Rationale (required)"), rationale,
       h("span", { id: "rationale-help", class: "small-text muted" }, "Leave out names and contact details.")),
     !closed && h("div", { class: "field" }, h("label", { for: "amount" }, "Approved amount (optional)"), amount),
     h("div", { class: "row" }, closed
-      ? h("button", { class: "button primary", type: "button", onclick: withReason((b) => act(b, () => post("reopen", { rationale: rationale.value }), "Reopened. Submit it to run the checks again.")) }, "Admin reopen")
-      : [h("button", { class: "button primary", type: "button", onclick: decide("APPROVED", "Approved. Your decision is on record.") }, "Approve"),
-        h("button", { class: "button danger", type: "button", onclick: decide("REJECTED", "Rejected. Your decision is on record.") }, "Reject"),
-        status !== "ESCALATED_TO_SIU" && h("button", { class: "button", type: "button", onclick: decide("ESCALATED_TO_SIU", "Escalated to SIU.") }, "Escalate to SIU")]),
+      ? guarded("reopen", { class: "button primary", onclick: withReason((b) => act(b, () => post("reopen", { rationale: rationale.value }), "Reopened. Submit it to run the checks again.")) }, "Admin reopen")
+      : [guarded("APPROVED", { class: "button primary", onclick: decide("APPROVED", "Approved. Your decision is on record.") }, "Approve"),
+        guarded("REJECTED", { class: "button danger", onclick: decide("REJECTED", "Rejected. Your decision is on record.") }, "Reject"),
+        status !== "ESCALATED_TO_SIU" && guarded("ESCALATED_TO_SIU", { class: "button", onclick: decide("ESCALATED_TO_SIU", "Escalated to SIU.") }, "Escalate to SIU")]),
     status === "PENDING_HUMAN_APPROVAL" && h("div", null, submitButton("Run the checks again", true, false)));
 }
 
