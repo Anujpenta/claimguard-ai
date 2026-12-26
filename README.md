@@ -2,6 +2,8 @@
 
 Insurance claims triage with a citation-backed AI check, deterministic fraud rules and a human decision on every claim. Personal data is replaced with tokens before any model sees a claim, and the originals stay in an encrypted vault.
 
+**Built by [Anuj Penta](https://www.linkedin.com/in/anuj-penta-314a14321/)**, with Claude Code as AI coding assistant. [More on who did what](#who-built-this).
+
 The demo is **free, offline and repeatable**: it replays real Gemini answers that were recorded once.
 
 ![The reviewer workbench: redacted evidence, policy grounding, and fraud triage with the approval gate](docs/workbench.jpg)
@@ -120,5 +122,11 @@ Changing the prompt, policies, redaction or model makes recorded answers stop ma
 | `fixtures` | Synthetic policies, bills, demo claims, golden set and recordings |
 
 The interactive API reference at `/docs` loads its viewer from a CDN, so that one page needs internet. `/openapi.json` works offline. Design decisions are recorded in [PROJECT_BLUEPRINT.md](PROJECT_BLUEPRINT.md).
+
+## Who built this
+
+I'm **Anuj Penta**, a computer science undergraduate. I set the goal and requirements for ClaimGuard, made the product decisions, and tested it as a user. Decisions I drove include a demo that costs nothing and runs offline, stronger name redaction before any text reaches a model, and showing each role what it may do.
+
+I built it with **Claude Code**, an AI coding assistant, and the commits it worked on say so. Questions about the design are welcome on [LinkedIn](https://www.linkedin.com/in/anuj-penta-314a14321/).
 
 All people, identifiers, policies and bills in this repository are fictitious.
